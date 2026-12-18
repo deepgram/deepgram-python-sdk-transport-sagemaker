@@ -165,7 +165,8 @@ How a handoff works:
    at the next clean boundary inside the agreed region: for `v1/listen`, the
    end of a final result whose last words the new stream has too; for
    `v2/listen`, an `EndOfTurn` while the new stream is not inside a turn that
-   started earlier.
+   started earlier, or, inside a long turn, the end of a word both streams
+   have (see **Flux turns** below).
 4. At the cut, the application gets the old stream's results up to the anchor
    and the new stream's results after it. The new stream's word times,
    `start`, `audio_window_*`, `UtteranceEnd` and `SpeechStarted` times move
@@ -179,7 +180,10 @@ If the streams have not agreed `handoff_max_overlap` seconds after the new
 stream opened, the cut is forced at the next boundary, with repeats removed by
 time and text; a forced cut is done by `max_stream_duration` at the latest. If
 the old stream fails while the next one is open, the next one takes over at
-once. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
+once. If the next stream returns an `Error` message (for example, because
+the endpoint does not accept the audio format), the transport abandons it and
+tries again 5 seconds later; after 5 failures in a row it turns the handoff off
+for the session. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
 whether it was agreed or forced, the overlap and agreement seconds, the stream
 ages, the anchor, the matched words and the speaker map.
 
@@ -198,6 +202,19 @@ used yet, and a new id only when every known speaker is taken. In a live test
 with two LibriSpeech speakers alternating in 20-40 s turns (6 minutes, 9
 handoffs), every word's speaker matched the ground truth, as in a single
 stream.
+
+**Flux turns.** Flux turns can run for tens of seconds, so the streams also
+compare the words of turns still in progress. A word counts only once it is 5
+seconds behind both streams' audio window and before the last word of a turn
+in progress: in live tests Flux reported a turn's words, and its
+`StartOfTurn`, up to about 4 seconds after its audio window had passed them.
+If the streams have agreed while the old stream stays inside one turn for 4
+more seconds, the cut is made inside that turn, at the end of a word both
+streams have. The turn continues for the application under the same
+`turn_index`: each later message of the new stream's turn carries the old
+stream's words up to the cut and the new stream's words after it, its
+`audio_window_start` is where the turn began, and its `StartOfTurn` becomes an
+`Update`. `audio_window_end` never goes backwards across a cut.
 
 **Session `Metadata`.** The `Metadata` message at the end of a session that
 had handoffs carries the first stream's `request_id` and `created`, the total
@@ -253,7 +270,13 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   (plus connect time), so the endpoint serves one extra stream per session
   for that time, and audio in the overlap is processed twice.
 - A Flux turn that is still open when the cut is forced delays it by up to 10
-  seconds; after that the new stream's open turn continues the old one.
+  seconds; after that the cut is made inside the turn, at the old stream's
+  last word, and the new stream's turn continues it.
+- The transport does not change which formats an endpoint accepts. In live
+  tests a Flux endpoint (`encoding=linear16` and `sample_rate` per its
+  listing) accepted raw linear16, WAV, Ogg Opus, WebM Opus and raw Opus, and
+  returned an `Error` for MP3, AAC, Ogg Vorbis and FLAC, on the first stream
+  as on later ones.
 
 **What an application can still notice.** The transport makes a handoff look
 like one stream, but these differences remain:
@@ -273,6 +296,17 @@ like one stream, but these differences remain:
   for raw audio, MP3, AAC, Ogg Opus, FLAC and Ogg/Matroska Vorbis. At the cut itself the two streams agree, and no word is lost or
   repeated. With the default settings a handoff happens about every 23
   minutes, so far fewer passages are affected.
+- Flux STT, same kind of live tests: on clear speech (15 minutes, 18
+  handoffs, all agreed) 0 of 1504 words differed and all 300 `EndOfTurn`
+  messages matched a single stream, with end times within 0.12 s. On two
+  LibriSpeech speakers (6 minutes, 8 handoffs) 11 of 997 words differed. On
+  the old radio audio the streams rarely agree, so most cuts are forced and
+  67 to 148 of about 1330 words differed between runs, besides a passage
+  where the single stream itself repeated "No." for 126 words. A stream that
+  starts mid-session can also end a turn where one long stream did not: one
+  extra `EndOfTurn` per 6-minute test. At every cut, no word was lost or
+  repeated, and `turn_index`, `sequence_id` and `audio_window_end` kept counting
+  up.
 - The session `Metadata` has an extra `handoff` field.
 - A speaker who is silent for the whole overlap cannot be matched by voice.
   When they speak again, they get the id of the most recently heard known
