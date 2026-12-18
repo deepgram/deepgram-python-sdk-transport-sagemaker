@@ -329,6 +329,15 @@ class TestSageMakerTransportInit:
         assert transport._stream is None
         assert transport._output_stream is None
 
+    @pytest.mark.asyncio
+    async def test_errors_after_close_are_not_retried(self):
+        """A send cancelled by close() must not reconnect the closed transport."""
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep"), "v1/listen", "")
+        await transport.close()
+
+        assert await transport._handle_retryable_error(asyncio.CancelledError()) is False
+        assert transport._retry_attempt == 0
+
 
 class TestExports:
     """Tests for package-level exports."""

@@ -315,6 +315,8 @@ class SageMakerTransport:
                     self._connected = True
                     return
                 except BaseException as exc:  # noqa: BLE001 -- classify below
+                    if self._closed:
+                        raise
                     last_error = exc
                     cls = classify(exc)
                     attempt = self._retry_attempt
@@ -461,6 +463,11 @@ class SageMakerTransport:
         """
         if self._close_sent:
             logger.info("handle error: closeSent=True -> treating as normal close")
+            return False
+        if self._closed:
+            # close() was called (for example while a send was in flight):
+            # never reconnect a transport the caller has closed.
+            logger.info("handle error: transport closed -> not retrying (%s)", _summarize(exc))
             return False
 
         cls = classify(exc)
