@@ -428,6 +428,52 @@ def _wer_words(ref: list[W], hyp: list[W]) -> tuple[int, int]:
     return edit_distance(r, h), len(r)
 
 
+def _eots(run: Run) -> list[dict[str, Any]]:
+    return [m for m in run.msgs if m.get("type") == "TurnInfo" and m.get("event") == "EndOfTurn"]
+
+
+def _report_turns(base: Run, handoff: Run, control: Run | None, anchors: list[float]) -> None:
+    """Matches each baseline EndOfTurn to the handoff's by audio_window_end
+    (within 1.5 s) and prints count, timing and transcript differences, near
+    a cut (an anchor inside the baseline turn or within 5 s of its end) and
+    elsewhere. A baseline turn with no match, or two baseline turns matched
+    by one handoff turn, points at a split or merged turn."""
+    for label, other in (("handoff", handoff), ("baseline2", control)):
+        if other is None:
+            continue
+        b, h = _eots(base), _eots(other)
+        used: set[int] = set()
+        deltas: list[float] = []
+        unmatched_near = unmatched_far = text_near = text_far = 0
+        for t in b:
+            end = t.get("audio_window_end", 0.0)
+            start = t.get("audio_window_start", 0.0)
+            near = any(start - 1.0 <= a <= end + 5.0 for a in anchors)
+            cands = [(abs(x.get("audio_window_end", 0.0) - end), i) for i, x in enumerate(h) if i not in used]
+            cands = [c for c in cands if c[0] <= 1.5]
+            if not cands:
+                unmatched_near += near
+                unmatched_far += not near
+                continue
+            _, i = min(cands)
+            used.add(i)
+            deltas.append(h[i].get("audio_window_end", 0.0) - end)
+            if _norm_text(h[i].get("transcript", "")) != _norm_text(t.get("transcript", "")):
+                text_near += near
+                text_far += not near
+        deltas.sort()
+        pick = lambda q: deltas[min(len(deltas) - 1, int(q * len(deltas)))] if deltas else 0.0  # noqa: E731
+        print(f"EndOfTurn {label} vs baseline: {len(h)} vs {len(b)} turns; unmatched baseline turns near cuts "
+              f"{unmatched_near}, elsewhere {unmatched_far}; extra {label} turns {len(h) - len(used)}; "
+              f"end-time delta p10 {pick(0.1):+.3f} p50 {pick(0.5):+.3f} p90 {pick(0.9):+.3f} "
+              f"max |{max((abs(d) for d in deltas), default=0.0):.3f}| s; transcript differs near cuts "
+              f"{text_near}, elsewhere {text_far}")
+
+
+def _norm_text(text: str) -> str:
+    return " ".join(normalize_words(text))
+
+
 def _split_errors(ref: list[W], hyp: list[W], near: Callable[[W], bool]) -> tuple[int, int, int, int]:
     """Word differences between two whole transcripts, each counted near an
     anchor or elsewhere by the time of the words involved: ``(errors near,
@@ -702,6 +748,8 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         checks.append(("one EndOfTurn per turn, no skipped turn", dup + gaps == 0,
                        f"{dup} duplicate EndOfTurn, {gaps} skipped indices; {len(ends)} turns"
                        + (f" (baseline {len(base.turns)})" if base else "")))
+        if base is not None:
+            _report_turns(base, handoff, control, anchors)
 
     if base is not None:
         if base.errors:
@@ -875,6 +923,8 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
             "baseline": [w.__dict__ for w in base.words] if base else None,
             "baseline2": [w.__dict__ for w in control.words] if control else None,
             "streams": [[w.__dict__ for w in ws] for ws in raw_streams],
+            "eot": {name: _eots(r) for name, r in (("handoff", handoff), ("baseline", base),
+                                                   ("baseline2", control)) if r is not None},
             "logs": logs,
         }, indent=1))
 
