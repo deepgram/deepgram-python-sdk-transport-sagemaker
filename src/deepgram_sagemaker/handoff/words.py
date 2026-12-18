@@ -108,8 +108,14 @@ def vote_speakers(a: list[Word], b: list[Word], pairs: list[tuple[int, int]]) ->
 
 
 class SpeakerMap:
-    """Local-to-global speaker ids for one stream. Unknown local ids get the
-    next fresh global id from the shared :class:`SpeakerRegistry`."""
+    """Local-to-global speaker ids for one stream.
+
+    A local id not mapped at the cutover (that speaker was silent during the
+    overlap) takes the known global id this stream has not used yet that was
+    heard most recently: in a conversation, a speaker who reappears after a
+    handoff is far more often a returning speaker than a new one. Only when
+    every known id is already used by this stream does it get a fresh id. The
+    first stream keeps its own ids."""
 
     def __init__(self, registry: SpeakerRegistry, initial: dict[int, int] | None = None, identity: bool = False):
         self._registry = registry
@@ -121,9 +127,12 @@ class SpeakerMap:
     def __call__(self, local: int) -> int:
         g = self._map.get(local)
         if g is None:
-            g = local if self._identity and not self._registry.taken(local) else self._registry.fresh()
+            if self._identity and not self._registry.taken(local):
+                g = local
+            else:
+                g = self._registry.unused(set(self._map.values()))
             self._map[local] = g
-            self._registry.note(g)
+        self._registry.heard(g)
         return g
 
     @property
@@ -132,16 +141,31 @@ class SpeakerMap:
 
 
 class SpeakerRegistry:
-    """Global speaker ids handed out so far in the session."""
+    """Global speaker ids handed out so far in the session, and when each
+    was last heard."""
 
     def __init__(self) -> None:
         self._seen: set[int] = set()
+        self._heard: dict[int, int] = {}
+        self._clock = 0
 
     def note(self, g: int) -> None:
         self._seen.add(g)
 
     def taken(self, g: int) -> bool:
         return g in self._seen
+
+    def heard(self, g: int) -> None:
+        self._seen.add(g)
+        self._clock += 1
+        self._heard[g] = self._clock
+
+    def unused(self, used: set[int]) -> int:
+        """The most recently heard known id not in ``used``, else a fresh one."""
+        free = [g for g in self._seen if g not in used]
+        if free:
+            return max(free, key=lambda g: self._heard.get(g, 0))
+        return self.fresh()
 
     def fresh(self) -> int:
         g = max(self._seen) + 1 if self._seen else 0

@@ -468,3 +468,22 @@ class TestTiming:
     def test_validation(self, kw, match):
         with pytest.raises(ValueError, match=match):
             SageMakerConfig(endpoint_name="ep", **kw)
+
+
+def test_speaker_silent_in_overlap_takes_an_unused_known_id() -> None:
+    from deepgram_sagemaker.handoff.words import SpeakerMap, SpeakerRegistry
+
+    reg = SpeakerRegistry()
+    first = SpeakerMap(reg, identity=True)
+    assert [first(0), first(1), first(0)] == [0, 1, 0]
+    # Only speaker 0 talked during the overlap: the new stream's local 1 is
+    # the other known speaker, not a new one.
+    second = SpeakerMap(reg, {0: 0})
+    assert second(1) == 1
+    # Every known id is used: a third local speaker is new.
+    assert second(2) == 2
+    # Among unused known ids, the most recently heard one is chosen.
+    third = SpeakerMap(reg, {5: 2})
+    second(0)
+    second(1)
+    assert third(7) == 1

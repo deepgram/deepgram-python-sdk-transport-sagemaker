@@ -268,8 +268,13 @@ like one stream, but these differences remain:
   repeated. With the default settings a handoff happens about every 23
   minutes, so far fewer passages are affected.
 - The session `Metadata` has an extra `handoff` field.
-- A speaker who is silent for the whole overlap gets a new speaker id when
-  they speak again.
+- A speaker who is silent for the whole overlap cannot be matched by voice.
+  When they speak again, they get the id of the most recently heard known
+  speaker that the new stream has not used yet; a new id only when every
+  known speaker is taken. A genuinely new speaker who joins while a known one
+  is unmatched gets that known speaker's id. Each stream also diarizes on its
+  own, so its labels can split or merge speakers differently from one long
+  stream.
 
 To check a handoff end to end against an endpoint, run
 [`loadtest/handoff.py`](loadtest/handoff.py) (`python -m loadtest.handoff --help`).
