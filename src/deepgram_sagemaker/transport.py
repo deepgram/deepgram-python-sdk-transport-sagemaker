@@ -354,6 +354,10 @@ class SageMakerTransport:
             # Unreachable -- loop returns or raises.
             del last_error
 
+    async def connect(self) -> None:
+        """Open the stream now instead of on the first ``send``/``recv``."""
+        await self._ensure_connected()
+
     async def _do_connect(self) -> None:
         """Single connect attempt -- invokes the bidi stream and waits for the
         output stream to become available."""
@@ -767,6 +771,14 @@ class SageMakerTransportFactory:
         # Strip leading slash -- SageMaker expects "v1/listen" not "/v1/listen"
         invocation_path = parsed.path.lstrip("/")
         query_string = parsed.query  # already URL-encoded
+
+        if self._config.stream_handoff:
+            from .handoff import HandoffTransport, handoff_unsupported_reason
+
+            reason = handoff_unsupported_reason(invocation_path, query_string)
+            if reason is None:
+                return HandoffTransport(self._config, invocation_path, query_string)
+            logger.debug("stream handoff not used for %s: %s", invocation_path, reason)
 
         return SageMakerTransport(
             config=self._config,

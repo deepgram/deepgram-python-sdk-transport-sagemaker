@@ -1,0 +1,583 @@
+"""A transport that hands a long session over to fresh SageMaker streams.
+
+SageMaker closes a bidirectional stream after 30 minutes. The
+:class:`HandoffTransport` presents one transport to the SDK and owns one or
+more inner :class:`~deepgram_sagemaker.transport.SageMakerTransport` streams:
+
+1. The application talks to the *primary* stream. Every audio byte is counted
+   (see :mod:`.audio`) and the most recent seconds are kept in a ring buffer.
+2. When the primary stream is ``max_stream_duration - handoff_window`` old, a
+   *candidate* stream is opened (pre-warm). It receives the buffered
+   pre-roll audio, then the live audio in parallel with the primary stream.
+3. The strategy for the API (see :mod:`.strategy`) aligns the results of the
+   two streams, picks an anchor, emits the old stream's results up to the
+   anchor and the new stream's results after it, and calls :meth:`cutover`.
+4. The old stream stops getting audio, receives ``CloseStream``, and is
+   drained and closed in the background.
+
+The application sees one continuous session: all timestamps are on one audio
+timeline that starts at the first byte of the session.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any, Callable
+
+from ..config import SageMakerConfig
+from ..transport import SageMakerTransport, _summarize, logger
+from .audio import (
+    AudioFormat,
+    AudioRing,
+    format_from_query,
+    parse_wav_header,
+    query_params,
+    with_raw_format,
+)
+from .strategy import CutoverInfo, HandoffStrategy, Mode, Role, StreamInfo, strategy_for
+
+# Delay before trying again when the candidate stream fails to open.
+CANDIDATE_RETRY_DELAY = 5.0
+# Size of the pieces the pre-roll audio is sent in.
+PREROLL_CHUNK_BYTES = 8192
+# Share of the handoff window, at its end, in which the anchor rules relax.
+RELAXED_SHARE = 1 / 3
+
+InnerFactory = Callable[[str], Any]
+
+_CLOSE_STREAM = json.dumps({"type": "CloseStream"})
+
+
+class _Stream:
+    """One inner stream plus its writer and reader tasks."""
+
+    def __init__(self, transport: Any, info: StreamInfo, started: float) -> None:
+        self.transport = transport
+        self.info = info
+        self.started = started
+        self.offset_bytes = 0
+        self.queue: asyncio.Queue[tuple[Any, asyncio.Future[None] | None]] = asyncio.Queue()
+        self.writer: asyncio.Task[None] | None = None
+        self.reader: asyncio.Task[None] | None = None
+        self.ended = False
+        self.closed = False
+
+    def enqueue(self, data: Any, want_result: bool = False) -> asyncio.Future[None] | None:
+        fut: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if want_result else None
+        self.queue.put_nowait((data, fut))
+        return fut
+
+
+class HandoffTransport(SageMakerTransport):
+    """Drop-in :class:`SageMakerTransport` that survives the 30-minute
+    SageMaker stream limit. Built by :class:`SageMakerTransportFactory` when
+    ``SageMakerConfig.stream_handoff`` is on and the API has a strategy.
+
+    It subclasses :class:`SageMakerTransport` only so existing code that
+    checks the type or reads ``endpoint_name`` / ``invocation_path`` keeps
+    working; the network work is done by the inner streams.
+    """
+
+    def __init__(
+        self,
+        config: SageMakerConfig,
+        invocation_path: str,
+        query_string: str,
+        *,
+        inner_factory: InnerFactory | None = None,
+        clock: Callable[[], float] | None = None,
+        tick_interval: float = 0.25,
+    ) -> None:
+        super().__init__(config, invocation_path, query_string)
+        self._inner_factory: InnerFactory = inner_factory or (
+            lambda qs: SageMakerTransport(config, invocation_path, qs)
+        )
+        self._clock = clock or time.monotonic
+        self._tick_interval = tick_interval
+        self._params = query_params(query_string)
+
+        factory = strategy_for(invocation_path)
+        self._strategy: HandoffStrategy = (
+            factory(self, self._params) if factory is not None else HandoffStrategy(self, self._params)
+        )
+        self._format, reason = format_from_query(self._params)
+        if reason is None and factory is None:
+            reason = f"no handoff strategy for {invocation_path}"
+        if reason is None:
+            reason = self._strategy.unsupported_reason()
+        self._disabled_reason: str | None = None
+        self._sniff: bytearray | None = None
+        self._wav = False
+        self._ring: AudioRing | None = None
+        if reason is not None:
+            self._disable(reason)
+        elif self._format is None:
+            self._sniff = bytearray()
+        else:
+            self._init_ring()
+
+        self._out: asyncio.Queue[Any] = asyncio.Queue()
+        self._eof = False
+        self._started = False
+        self._app_closed = False
+        self._streams: list[_Stream] = []
+        self._primary: _Stream | None = None
+        self._candidate: _Stream | None = None
+        self._connecting = False
+        self._next_attempt = 0.0
+        self._configure_history: list[str] = []
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._ticker: asyncio.Task[None] | None = None
+        self.handoff_count = 0
+
+    # ------------------------------------------------------------------
+    # HandoffHost interface (called by the strategy)
+
+    def emit(self, message: str) -> None:
+        self._out.put_nowait(message)
+
+    def now(self) -> float:
+        return self._clock()
+
+    @property
+    def overlap(self) -> float:
+        return self._config.handoff_overlap
+
+    def send_control(self, stream: StreamInfo, message: str) -> None:
+        for s in self._streams:
+            if s.info is stream and not s.closed:
+                s.enqueue(message)
+
+    def cutover(self, info: CutoverInfo) -> None:
+        old, new = self._primary, self._candidate
+        if old is None or new is None:
+            return
+        now = self.now()
+        old.info.role = Role.DRAINING
+        new.info.role = Role.PRIMARY
+        self._primary, self._candidate = new, None
+        self.handoff_count += 1
+        logger.info(
+            "handoff #%d: stream %d (age %.1fs) -> stream %d (age %.1fs, audio offset %.3fs); "
+            "anchor=%.3fs reason=%s matched=%d/%d words dropped_old=%d dropped_new=%d speaker_map=%s",
+            self.handoff_count,
+            old.info.index,
+            now - old.started,
+            new.info.index,
+            now - new.started,
+            new.info.offset,
+            info.anchor,
+            info.reason,
+            info.matched_words,
+            info.compared_words,
+            info.dropped_old,
+            info.dropped_new,
+            info.speaker_map,
+        )
+        if not old.ended:
+            old.enqueue(_CLOSE_STREAM)
+        self._spawn(self._drain(old))
+
+    # ------------------------------------------------------------------
+    # Audio accounting
+
+    def _disable(self, reason: str) -> None:
+        if self._disabled_reason is None:
+            self._disabled_reason = reason
+            if self._config.stream_handoff:
+                logger.warning(
+                    "stream handoff disabled for this session: %s; the stream will end at the "
+                    "SageMaker limit of 30 minutes",
+                    reason,
+                )
+        self._sniff = None
+        self._ring = None
+
+    def _init_ring(self) -> None:
+        assert self._format is not None
+        cap = int((self._config.handoff_preroll + 2.0) * self._format.bytes_per_second)
+        self._ring = AudioRing(cap)
+
+    def _account_audio(self, raw: bytes) -> None:
+        if self._disabled_reason is not None:
+            return
+        if self._sniff is not None:
+            self._sniff += raw
+            fmt, data_offset, reason = parse_wav_header(bytes(self._sniff))
+            if reason is not None:
+                self._disable(reason)
+                return
+            if fmt is None or data_offset is None:
+                return
+            self._format, self._wav = fmt, True
+            pcm = bytes(self._sniff[data_offset:])
+            self._sniff = None
+            self._init_ring()
+            assert self._ring is not None
+            self._ring.append(pcm)
+            logger.info("stream handoff: WAV audio detected (%s, %d Hz, %d ch)", fmt.encoding, fmt.sample_rate,
+                        fmt.channels)
+            return
+        if self._ring is not None:
+            self._ring.append(raw)
+
+    @property
+    def audio_seconds(self) -> float:
+        """Audio sent so far, in seconds (0 when the format is unknown)."""
+        if self._ring is None or self._format is None:
+            return 0.0
+        return self._ring.end / self._format.bytes_per_second
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+
+    def _spawn(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    def _start(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        s = _Stream(self._inner_factory(self.query_string), StreamInfo(0, 0.0, Role.PRIMARY), self.now())
+        self._streams.append(s)
+        self._primary = s
+        s.writer = self._spawn(self._write_loop(s))
+        s.reader = self._spawn(self._read_loop(s))
+        if self._disabled_reason is None:
+            self._ticker = self._spawn(self._tick_loop())
+
+    async def _tick_loop(self) -> None:
+        while not self._closed:
+            await asyncio.sleep(self._tick_interval)
+            try:
+                self._tick()
+            except Exception:  # noqa: BLE001 -- never let the ticker kill the session
+                logger.exception("stream handoff: tick failed; disabling handoff")
+                self._fail_safe()
+
+    def _mode(self, age: float) -> Mode:
+        cfg = self._config
+        if age >= cfg.max_stream_duration:
+            return Mode.FORCED
+        if age >= cfg.max_stream_duration - cfg.effective_handoff_window * RELAXED_SHARE:
+            return Mode.RELAXED
+        return Mode.STRICT
+
+    def _tick(self) -> None:
+        if self._disabled_reason is not None or self._app_closed or self._closed or self._primary is None:
+            return
+        now = self.now()
+        age = now - self._primary.started
+        cfg = self._config
+        open_at = cfg.max_stream_duration - cfg.effective_handoff_window
+        if (
+            self._candidate is None
+            and not self._connecting
+            and self._format is not None
+            and age >= open_at
+            and now >= self._next_attempt
+        ):
+            self._connecting = True
+            self._spawn(self._open_candidate())
+        if self._candidate is not None:
+            self._strategy.evaluate(self._mode(age))
+
+    async def _open_candidate(self) -> None:
+        assert self._primary is not None and self._format is not None and self._ring is not None
+        index = len(self._streams)
+        qs = with_raw_format(self.query_string, self._format) if self._wav else self.query_string
+        s = _Stream(self._inner_factory(qs), StreamInfo(index, 0.0, Role.CANDIDATE), self.now())
+        primary = self._primary
+        logger.info(
+            "stream handoff: opening stream %d (stream %d is %.1fs old, %.1fs of audio sent)",
+            index,
+            primary.info.index,
+            s.started - primary.started,
+            self.audio_seconds,
+        )
+        try:
+            connect = getattr(s.transport, "connect", None)
+            if connect is not None:
+                await connect()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- retried later
+            logger.warning("stream handoff: stream %d failed to open: %s; retrying in %.0fs", index,
+                           _summarize(exc), CANDIDATE_RETRY_DELAY)
+            self._connecting = False
+            self._next_attempt = self.now() + CANDIDATE_RETRY_DELAY
+            self._spawn(self._close_inner(s))
+            return
+        self._connecting = False
+        if self._closed or self._app_closed or self._disabled_reason is not None or self._primary is not primary:
+            self._spawn(self._close_inner(s))
+            return
+        # Synchronous from here on: no audio can interleave with the pre-roll.
+        fmt, ring = self._format, self._ring
+        bps = fmt.bytes_per_second
+        start = max(primary.offset_bytes, ring.end - int(self._config.handoff_preroll * bps), ring.start)
+        start = -(-start // fmt.frame_bytes) * fmt.frame_bytes  # round up to a whole frame
+        s.offset_bytes = start
+        s.info.offset = start / bps
+        for cfg in self._configure_history:
+            s.enqueue(cfg)
+            s.info.suppress_acks += 1
+        preroll = ring.slice_from(start)
+        for i in range(0, len(preroll), PREROLL_CHUNK_BYTES):
+            s.enqueue(preroll[i:i + PREROLL_CHUNK_BYTES])
+        self._streams.append(s)
+        self._candidate = s
+        s.writer = self._spawn(self._write_loop(s))
+        s.reader = self._spawn(self._read_loop(s))
+        logger.info(
+            "stream handoff: stream %d open after %.2fs; audio offset %.3fs, pre-roll %.2fs, replayed %d Configure",
+            index,
+            self.now() - s.started,
+            s.info.offset,
+            len(preroll) / bps,
+            len(self._configure_history),
+        )
+        self._strategy.begin(primary.info, s.info)
+
+    def _abort_candidate(self, reason: str, retry: bool = True) -> None:
+        s = self._candidate
+        if s is None:
+            return
+        self._candidate = None
+        logger.warning("stream handoff: abandoning stream %d: %s", s.info.index, reason)
+        try:
+            self._strategy.abort(s.info)
+        finally:
+            if retry:
+                self._next_attempt = self.now() + CANDIDATE_RETRY_DELAY
+            self._spawn(self._close_inner(s))
+
+    def _fail_safe(self) -> None:
+        """A strategy error must not break the session: keep the primary."""
+        self._disable("internal handoff error")
+        if self._candidate is not None:
+            self._abort_candidate("internal handoff error", retry=False)
+
+    async def _drain(self, s: _Stream) -> None:
+        if s.reader is not None and not s.ended:
+            try:
+                await asyncio.wait_for(asyncio.shield(s.reader), timeout=self._config.handoff_drain_timeout)
+            except asyncio.TimeoutError:
+                logger.warning("stream handoff: stream %d did not finish draining in %.1fs; closing it",
+                               s.info.index, self._config.handoff_drain_timeout)
+            except Exception:  # noqa: BLE001 -- reader errors are logged by the reader
+                pass
+        await self._close_inner(s)
+
+    async def _close_inner(self, s: _Stream) -> None:
+        if s.closed:
+            return
+        s.closed = True
+        current = asyncio.current_task()
+        for task in (s.writer, s.reader):
+            if task is not None and task is not current and not task.done():
+                task.cancel()
+        try:
+            await s.transport.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("stream handoff: closing stream %d failed: %s", s.info.index, _summarize(exc))
+        logger.info("stream handoff: stream %d closed", s.info.index)
+
+    # ------------------------------------------------------------------
+    # Inner stream I/O
+
+    async def _write_loop(self, s: _Stream) -> None:
+        while True:
+            data, fut = await s.queue.get()
+            try:
+                await s.transport.send(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if fut is not None and not fut.done():
+                    fut.set_exception(exc)
+                    continue
+                if s.info.role is Role.CANDIDATE and s is self._candidate:
+                    self._abort_candidate(f"send failed: {_summarize(exc)}")
+                    return
+                if s.info.role is Role.PRIMARY:
+                    self._out.put_nowait(exc)
+                    return
+                logger.info("stream handoff: send to draining stream %d failed: %s", s.info.index,
+                            _summarize(exc))
+                return
+            else:
+                if fut is not None and not fut.done():
+                    fut.set_result(None)
+
+    async def _read_loop(self, s: _Stream) -> None:
+        try:
+            while True:
+                msg = await s.transport.recv()
+                if msg is None:
+                    break
+                self._dispatch(s, msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            s.ended = True
+            self._on_stream_failed(s, exc)
+            return
+        s.ended = True
+        self._on_stream_ended(s)
+
+    def _dispatch(self, s: _Stream, msg: Any) -> None:
+        if not isinstance(msg, str):
+            if s.info.role is Role.PRIMARY:
+                self._out.put_nowait(msg)
+            return
+        if self._disabled_reason is not None and self._candidate is None:
+            if s.info.role is Role.PRIMARY:
+                self._out.put_nowait(msg)
+            return
+        try:
+            self._strategy.on_message(s.info, msg)
+        except Exception:  # noqa: BLE001
+            logger.exception("stream handoff: strategy failed on a message; disabling handoff")
+            self._fail_safe()
+            if s.info.role is Role.PRIMARY:
+                self._out.put_nowait(msg)
+
+    def _on_stream_ended(self, s: _Stream) -> None:
+        if self._closed:
+            return
+        role = s.info.role
+        if role is Role.DRAINING:
+            logger.info("stream handoff: stream %d drained", s.info.index)
+            return
+        if role is Role.CANDIDATE:
+            if s is self._candidate:
+                self._abort_candidate("stream ended before cutover")
+            return
+        if self._candidate is not None and not self._app_closed:
+            logger.warning("stream handoff: stream %d ended unexpectedly; cutting over to stream %d now",
+                           s.info.index, self._candidate.info.index)
+            self._emergency()
+            if self._primary is not s:
+                return
+        self._finish(None)
+
+    def _on_stream_failed(self, s: _Stream, exc: BaseException) -> None:
+        if self._closed:
+            return
+        role = s.info.role
+        if role is Role.DRAINING:
+            logger.info("stream handoff: draining stream %d ended with error: %s", s.info.index, _summarize(exc))
+            return
+        if role is Role.CANDIDATE:
+            if s is self._candidate:
+                self._abort_candidate(f"stream error: {_summarize(exc)}")
+            return
+        if self._candidate is not None and not self._app_closed:
+            logger.warning("stream handoff: stream %d failed (%s); cutting over to stream %d now",
+                           s.info.index, _summarize(exc), self._candidate.info.index)
+            self._emergency()
+            if self._primary is not s:
+                return
+        self._finish(exc)
+
+    def _emergency(self) -> None:
+        try:
+            self._strategy.emergency()
+        except Exception:  # noqa: BLE001
+            logger.exception("stream handoff: emergency cutover failed")
+
+    def _finish(self, item: Any) -> None:
+        self._out.put_nowait(item if item is not None else None)
+        if item is not None:
+            self._out.put_nowait(None)
+
+    # ------------------------------------------------------------------
+    # AsyncTransport protocol
+
+    async def connect(self) -> None:
+        self._start()
+
+    async def send(self, data: Any) -> None:
+        if self._closed:
+            raise RuntimeError("Transport is closed")
+        self._start()
+        primary = self._primary
+        assert primary is not None
+        candidate = self._candidate
+        if isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+            self._account_audio(raw)
+            fut = primary.enqueue(raw, want_result=True)
+            if candidate is not None:
+                candidate.enqueue(raw)
+            assert fut is not None
+            await fut
+            return
+        text = data if isinstance(data, str) else json.dumps(data) if isinstance(data, dict) else None
+        if text is None:
+            fut = primary.enqueue(data, want_result=True)
+            assert fut is not None
+            await fut
+            return
+        msg_type = _message_type(text)
+        if msg_type == "CloseStream":
+            self._app_closed = True
+            if candidate is not None:
+                self._abort_candidate("application closed the stream", retry=False)
+        elif msg_type == "Configure":
+            self._configure_history.append(text)
+            if candidate is not None:
+                candidate.enqueue(text)
+                candidate.info.suppress_acks += 1
+        elif candidate is not None:
+            candidate.enqueue(text)
+        fut = primary.enqueue(text, want_result=True)
+        assert fut is not None
+        await fut
+
+    async def recv(self) -> Any:
+        if self._eof:
+            return None
+        if self._closed and self._out.empty():
+            return None
+        self._start()
+        item = await self._out.get()
+        if item is None:
+            self._eof = True
+            return None
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._ticker is not None:
+            self._ticker.cancel()
+        await asyncio.gather(*(self._close_inner(s) for s in self._streams), return_exceptions=True)
+        for task in list(self._tasks):
+            if task is not asyncio.current_task() and not task.done():
+                task.cancel()
+        self._out.put_nowait(None)
+        logger.info("Closed SageMaker session: %s (%d handoffs)", self.endpoint_name, self.handoff_count)
+
+
+def _message_type(text: str) -> str | None:
+    try:
+        msg = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(msg, dict):
+        t = msg.get("type")
+        return t if isinstance(t, str) else None
+    return None
+
+
+__all__ = ["HandoffTransport", "AudioFormat"]
