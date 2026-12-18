@@ -34,6 +34,7 @@ from ..config import SageMakerConfig
 from ..transport import SageMakerTransport, _summarize, logger
 from .audio import AudioFormat, AudioRing, query_params
 from .formats import AudioParser, Forwarder, parser_for
+from .formats.base import GRID_SLACK
 from .strategy import CutoverInfo, HandoffStrategy, Mode, Role, StreamInfo, strategy_for
 
 # Delay before trying again when the candidate stream fails to open.
@@ -214,7 +215,7 @@ class HandoffTransport(SageMakerTransport):
             self._format_logged = True
             logger.info("stream handoff: audio is %s", parser.describe())
         # Keep the pre-roll plus a margin; never drop bytes a candidate may still need.
-        keep = parser.keep_from(self._config.handoff_preroll + 2.0)
+        keep = parser.keep_from(self._config.handoff_preroll + GRID_SLACK + 1.0)
         if self._candidate is not None:
             keep = min(keep, self._candidate.offset_bytes)
         ring.trim(keep)

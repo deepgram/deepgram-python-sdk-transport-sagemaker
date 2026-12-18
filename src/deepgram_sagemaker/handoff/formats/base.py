@@ -26,7 +26,7 @@ from dataclasses import dataclass
 # minute of audio on the grid, 19-31 off it). Cuts are placed on the grid.
 GRID = 0.01
 # How far from the requested pre-roll start a cut may move to reach the grid.
-GRID_SLACK = 2.0
+GRID_SLACK = 3.0
 
 
 def on_frame_grid(seconds: float) -> bool:
@@ -98,20 +98,19 @@ class AudioParser:
     def cut(self, min_offset: int, at_time: float) -> Cut | None:
         """A mark at or after ``min_offset`` to start the next stream at.
 
-        Marks whose ``shift`` is on the engine's frame grid (:data:`GRID`)
-        and within :data:`GRID_SLACK` seconds of ``at_time`` come first.
-        Among them, and failing that among all marks: the latest at most
+        A mark whose ``shift`` is on the engine's frame grid (:data:`GRID`)
+        and within :data:`GRID_SLACK` seconds of ``at_time`` comes first,
+        the closest to ``at_time``. Failing that: the latest mark at most
         ``at_time`` (so the pre-roll is at least what was asked), else the
         first after it."""
         marks = [m for m in self._marks if m[0] >= min_offset]
         on_grid = [m for m in marks if on_frame_grid(m[2]) and abs(m[1] - at_time) <= GRID_SLACK]
-        for pool in (on_grid, marks):
-            before = [m for m in pool if m[1] <= at_time + 1e-6]
-            if before:
-                return Cut(*before[-1])
-            if pool:
-                return Cut(*pool[0])
-        return None
+        if on_grid:
+            return Cut(*min(on_grid, key=lambda m: abs(m[1] - at_time)))
+        before = [m for m in marks if m[1] <= at_time + 1e-6]
+        if before:
+            return Cut(*before[-1])
+        return Cut(*marks[0]) if marks else None
 
     def keep_from(self, seconds_back: float) -> int:
         """Offset of the latest mark at least ``seconds_back`` before the end:

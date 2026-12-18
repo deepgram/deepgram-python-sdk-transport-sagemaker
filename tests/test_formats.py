@@ -346,30 +346,40 @@ def test_vorbis_block_sizes_reproduce_granule_positions(tmp_path: Path) -> None:
 
 
 @needs_ffmpeg
-def test_ogg_vorbis_cut_is_sample_exact(tmp_path: Path) -> None:
+@pytest.mark.parametrize("fmt", ["ogg", "matroska"])
+def test_vorbis_cut_is_sample_exact(fmt: str, tmp_path: Path) -> None:
     """The new stream decodes to exactly the session's samples from its shift
     on: the first packet, which a decoder returns no audio for, is counted."""
-    data = _pink_noise_vorbis(tmp_path, "ogg")
+    data = _pink_noise_vorbis(tmp_path, fmt)
     p = DetectingParser()
     _feed(p, data)
-    cut = p.cut(0, 6.0)
-    assert cut is not None
-    fw = p.forwarder(cut)
-    new = _pcm(p.header() + fw.push(data[cut.offset:]) + fw.flush())
     old = _pcm(data)
-    start = round(cut.shift * 16000)
-    assert new[2000:10000] == old[start + 2000:start + 10000]
+    for at in (3.0, 6.0, 8.5):
+        cut = p.cut(0, at)
+        assert cut is not None
+        fw = p.forwarder(cut)
+        new = _pcm(p.header() + fw.push(data[cut.offset:]) + fw.flush())
+        start = round(cut.shift * 16000)
+        assert new[2000:10000] == old[start + 2000:start + 10000], (fmt, at, cut)
 
 
-@needs_ffmpeg
-def test_matroska_vorbis_cut_counts_the_first_packet(tmp_path: Path) -> None:
-    data = _pink_noise_vorbis(tmp_path, "matroska")
-    p = DetectingParser()
-    _feed(p, data)
-    inner = p.inner
-    assert inner.vorbis is not None
-    cut = p.cut(0, 6.0)
-    assert cut is not None
-    cluster_time = inner._cluster_time[cut.offset] * inner.scale / 1e9
-    # Two short blocks (prev/4 + cur/4) or more past the cluster's timecode.
-    assert cut.shift - cluster_time >= 2 * (inner.vorbis.sizes[0] // 4) / 16000 - 1e-9
+
+def _simple_block(flags: int, lace: bytes, frames: list[bytes]) -> bytes:
+    body = b"\x81\x00\x00" + bytes([flags]) + lace + b"".join(frames)
+    return b"\xa3\x40" + bytes([len(body)]) + body
+
+
+@pytest.mark.parametrize("flags, lace", [
+    (0x82, bytes([2, 3, 5])),  # Xiph: three frames, sizes 3 and 5
+    (0x86, bytes([2, 0x83, 0xC1])),  # EBML: 3, then 3 + (0x41 - 63) = 5
+    (0x84, bytes([2])),  # fixed: three frames of 4 bytes
+])
+def test_matroska_laced_frames(flags: int, lace: bytes) -> None:
+    from deepgram_sagemaker.handoff.formats.matroska import SIMPLE_BLOCK, MatroskaParser
+
+    if flags == 0x84:
+        frames = [b"\x10abc", b"\x20abc", b"\x30abc"]
+    else:
+        frames = [b"\x10ab", b"\x20abcd", b"\x30x"]
+    data = _simple_block(flags, lace, frames)
+    assert MatroskaParser()._frames(data, 3, SIMPLE_BLOCK) == [0x10, 0x20, 0x30]

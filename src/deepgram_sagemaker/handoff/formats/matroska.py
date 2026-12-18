@@ -11,9 +11,9 @@ cluster timecode plus each block's relative timecode.
 Cuts are made at Cluster starts. Encoders start a cluster every few seconds
 (at most about 32 s apart for audio, the range of a block's relative
 timecode), so the pre-roll can be longer than ``handoff_preroll``. For
-Vorbis, the cut's time also counts the audio a decoder does not return for
-the first packet it gets (see :mod:`.vorbis`), so the cut is marked when the
-cluster's first block is read.
+Vorbis, time comes from the block sizes instead (see :mod:`.vorbis`): the
+number of samples a decoder has returned up to and including a cluster's
+first packet, which is where a stream cut there starts returning audio.
 Segments and Clusters of unknown size are supported.
 """
 
@@ -140,6 +140,7 @@ class MatroskaParser(AudioParser):
         self.vorbis: VorbisBlocks | None = None
         self._last_block: int | None = None  # Vorbis block size of the last block
         self._unmarked: tuple[int, float] | None = None  # Vorbis cluster awaiting its first block
+        self._samples = 0  # Vorbis samples a decoder has returned so far
 
     @property
     def parsed(self) -> int:
@@ -226,7 +227,7 @@ class MatroskaParser(AudioParser):
                 if size == UNKNOWN:
                     self.fail("Matroska block of unknown size")
                     continue
-                need = hl + 17 if eid == BLOCK_GROUP else hl + 5
+                need = hl + size if self.vorbis is not None else hl + 16 if eid == BLOCK_GROUP else hl + 4
                 if len(buf) < min(need, hl + size):
                     return
                 rel = self._block_time(buf.data, hl, eid)
@@ -261,20 +262,83 @@ class MatroskaParser(AudioParser):
         return int.from_bytes(data[pos:pos + 2], "big", signed=True)
 
     def _vorbis_block(self, data: bytes | bytearray, hl: int, eid: int) -> None:
+        """Counts the samples a decoder returns for each frame (see
+        :mod:`.vorbis`); a cluster is marked at the count after its first
+        frame, which is where a stream cut there starts returning audio."""
         assert self.vorbis is not None
-        start = self._block_start(data, hl, eid)
-        cur = None
-        if start is not None:
-            pos = start[0] + start[1] + 2  # flags byte
-            if pos + 1 < len(data) and not data[pos] & 0x06:  # one frame, not laced
-                cur = self.vorbis.blocksize(data[pos + 1])
-        if self._unmarked is not None:
-            offset, t = self._unmarked
-            self._unmarked = None
-            if cur is not None or self._last_block is None:
-                t += self.vorbis.skipped(self._last_block, cur) / self.vorbis.rate
+        frames = self._frames(data, hl, eid)
+        if frames is None:
+            self.fail("cannot read a Matroska Vorbis block")
+            return
+        for i, first in enumerate(frames):
+            cur = self.vorbis.blocksize(first) if first is not None else None
+            if cur is None:
+                self.fail("unreadable Vorbis packet in Matroska")
+                return
+            self._samples += self.vorbis.skipped(self._last_block, cur)
+            self._last_block = cur
+            if i == 0 and self._unmarked is not None:
+                offset, _ = self._unmarked
+                self._unmarked = None
+                t = self._samples / self.vorbis.rate
                 self._mark(offset, t, t)
-        self._last_block = cur
+
+    def _frames(self, data: bytes | bytearray, hl: int, eid: int) -> list[int | None] | None:
+        """First byte of each frame in a whole block (any lacing)."""
+        start = self._block_start(data, hl, eid)
+        if start is None:
+            return None
+        pos = start[0] + start[1] + 2
+        end = len(data)
+        if eid == BLOCK_GROUP:
+            inner = element_header(data, hl)
+            if inner is None:
+                return None
+            end = hl + inner[2] + inner[1]
+        if pos >= end:
+            return None
+        lacing = (data[pos] >> 1) & 3
+        pos += 1
+        if lacing == 0:
+            return [data[pos] if pos < end else None]
+        if pos >= end:
+            return None
+        n = data[pos] + 1
+        pos += 1
+        sizes: list[int] = []
+        if lacing == 1:  # Xiph
+            for _ in range(n - 1):
+                size = 0
+                while True:
+                    if pos >= end:
+                        return None
+                    b = data[pos]
+                    pos += 1
+                    size += b
+                    if b != 255:
+                        break
+                sizes.append(size)
+        elif lacing == 3:  # EBML
+            first = read_vint(data, pos, False)
+            if first is None:
+                return None
+            sizes.append(first[0])
+            pos += first[1]
+            for _ in range(n - 2):
+                v = read_vint(data, pos, False)
+                if v is None:
+                    return None
+                bias = (1 << (7 * v[1] - 1)) - 1
+                sizes.append(sizes[-1] + v[0] - bias)
+                pos += v[1]
+        else:  # fixed
+            each = (end - pos) // n
+            sizes = [each] * (n - 1)
+        out: list[int | None] = []
+        for size in [*sizes, end - pos - sum(sizes)]:
+            out.append(data[pos] if size > 0 and pos < end else None)
+            pos += size
+        return out
 
     def _segment_child(self, eid: int, body: bytes) -> None:
         if eid == INFO:
