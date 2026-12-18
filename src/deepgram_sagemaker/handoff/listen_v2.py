@@ -465,11 +465,14 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
         return
     own = [w for w in msg.get("words") or [] if isinstance(w, dict) and isinstance(w.get("start"), (int, float))
            and isinstance(w.get("end"), (int, float)) and (w["start"] + w["end"]) / 2 > point]
+    if own and prefix and normalize(own[0].get("word")) == normalize(prefix[-1].get("word")) and (
+            own[0]["start"] - prefix[-1]["start"] <= 1.0):
+        own = own[1:]  # the new stream placed A's last word a little later: not a second word
     words = [dict(w) for w in prefix] + own
     msg["words"] = words
     msg["transcript"] = " ".join(str(w.get("word", "")) for w in words)
     if isinstance(msg.get("audio_window_start"), (int, float)):
-        msg["audio_window_start"] = min(msg["audio_window_start"], window_start)
+        msg["audio_window_start"] = window_start  # where the session turn began
 
 
 def _words(msg: dict[str, Any]) -> list[tuple[str, float, float]]:

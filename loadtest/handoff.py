@@ -312,6 +312,8 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
             run.errors.append("timed out waiting for the stream to finish")
         except Exception as exc:  # noqa: BLE001
             run.errors.append(f"{type(exc).__name__}: {exc}")
+        if args.api == "listen-v2":
+            _add_open_turn(run)
 
 
 @dataclass
@@ -426,6 +428,16 @@ def _wer_words(ref: list[W], hyp: list[W]) -> tuple[int, int]:
     r = [_norm(w.text) for w in ref]
     h = [_norm(w.text) for w in hyp]
     return edit_distance(r, h), len(r)
+
+
+def _add_open_turn(run: Run) -> None:
+    """Words of a Flux turn still open when the stream closed (no EndOfTurn
+    came for it): its latest TurnInfo, so the transcript covers all audio."""
+    last = next((m for m in reversed(run.msgs) if m.get("type") == "TurnInfo"), None)
+    if last is None or last.get("event") == "EndOfTurn":
+        return
+    for w in last.get("words") or []:
+        run.words.append(W(w["word"], w.get("start") or 0.0, w.get("end") or 0.0, None))
 
 
 def _eots(run: Run) -> list[dict[str, Any]]:
