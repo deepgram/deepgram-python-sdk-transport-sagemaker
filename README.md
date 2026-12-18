@@ -192,7 +192,12 @@ new label is merged into a known speaker only on strong evidence (at least 3
 votes, 80 % agreement). A new label the mapping does not cover gets the next
 unused id. The mapping applies to every result of the new stream and carries
 over to later handoffs. A known speaker who does not talk during the overlap
-cannot be recognized and gets a new id when they next speak.
+cannot be recognized by voice: when the new stream shows a label the mapping
+does not cover, it gets the most recently heard known id the stream has not
+used yet, and a new id only when every known speaker is taken. In a live test
+with two LibriSpeech speakers alternating in 20-40 s turns (6 minutes, 9
+handoffs), every word's speaker matched the ground truth, as in a single
+stream.
 
 **Session `Metadata`.** The `Metadata` message at the end of a session that
 had handoffs carries the first stream's `request_id` and `created`, the total
@@ -262,9 +267,10 @@ like one stream, but these differences remain:
   same words, but a stream that starts mid-session can transcribe some
   passages differently from one that has run since the start. In live tests
   on hard, old radio audio (6 minutes, 9 handoffs at test settings) that was
-  17 to 47 of about 1390 words (1-3 %, depending on the audio format), mostly
-  away from the cuts, where two single streams differed by 0 to 3 words; on
-  clear speech it was 0. At the cut itself the two streams agree, and no word is lost or
+  16 to 46 of about 1390 words (1-3 %, depending on the audio format), mostly
+  away from the cuts, where two single streams differed by 0 to 4 words. On
+  clear speech (15 minutes, 19 handoffs, about every 45 s) it was 0 of 1504 words
+  for raw audio, MP3, AAC, Ogg Opus, FLAC and Ogg/Matroska Vorbis. At the cut itself the two streams agree, and no word is lost or
   repeated. With the default settings a handoff happens about every 23
   minutes, so far fewer passages are affected.
 - The session `Metadata` has an extra `handoff` field.
