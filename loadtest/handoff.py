@@ -636,10 +636,13 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
           f"{cfg.handoff_agreement:.0f}s, max overlap {cfg.handoff_max_overlap:.0f}s)")
     for line in handoff_lines:
         print("  " + line)
+    lags = [m.groups() for line in handoff_lines
+            for m in [re.search(r"behind live audio: old ([\d.]+)s, new ([\d.]+)s", line)] if m]
     if parsed:
-        print("  #   kind    overlap  agreement  anchor")
-        for (n, kind, overlap, agreement, _), t in zip(parsed, anchors):
-            print(f"  {n:<3} {kind:<7} {float(overlap):6.1f}s  {float(agreement):7.1f}s  {t:9.3f}s")
+        print("  #   kind    overlap  agreement  anchor     final results behind live: old  new")
+        for k, ((n, kind, overlap, agreement, _), t) in enumerate(zip(parsed, anchors)):
+            lag = f"{float(lags[k][0]):5.2f}s {float(lags[k][1]):5.2f}s" if k < len(lags) else ""
+            print(f"  {n:<3} {kind:<7} {float(overlap):6.1f}s  {float(agreement):7.1f}s  {t:9.3f}s  {lag}")
     notes = [line for line in logs if any(k in line for k in ("abandoning", "timed out", "disabled", "unexpectedly",
                                                                 "failed", "did not finish"))]
     for line in notes:
@@ -788,7 +791,7 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         checks.append(("old and new stream agree near every cut", sum(seam_total) == 0,
                        f"diffs per cut {seam_total}"))
     if args.diarize:
-        maps = [line.split("speaker_map=")[1] for line in handoff_lines if "speaker_map=" in line]
+        maps = [line.split("speaker_map=")[1].split(";")[0] for line in handoff_lines if "speaker_map=" in line]
         print(f"speaker maps per handoff (new stream label -> session label): {maps}")
         hs = _speakers(handoff.words)
         detail = f"handoff {hs}"
@@ -832,6 +835,11 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                     print(f"  cut {i} at {t:.2f}s")
                     print(f"    stream {i - 1} own: {fmt_r(_window(raw[i - 1], t - 3, t + 3))}")
                     print(f"    stream {i} own: {fmt_r(_window(raw[i], t - 3, t + 3))}")
+            if control is not None:
+                cpairs = _aligned(base.words, control.words)
+                ca, ct = _consistency(cpairs, _best_label_mapping(cpairs))
+                print(f"speaker consistency baseline2 vs baseline (control): {ca}/{ct} = "
+                      f"{ca / ct if ct else 0:.4f}")
             checks.append(("speaker consistency vs baseline", share >= args.min_speaker_consistency,
                            f"{agree}/{total} = {share:.4f} of aligned words (limit {args.min_speaker_consistency})"))
             checks.append(("no speaker label flip at a cutover", not flips, "; ".join(flips) or "none"))

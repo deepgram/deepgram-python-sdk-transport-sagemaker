@@ -94,7 +94,8 @@ class ListenV2Strategy(HandoffStrategy):
         self.old, self.new = old, new
         self.mode = Mode.STRICT
         self.forced_since = None
-        self.tracker = AgreementTracker(new.offset + EDGE_SECONDS)
+        # Agreement counts only audio both streams got live, not the pre-roll.
+        self.tracker = AgreementTracker(max(new.offset + EDGE_SECONDS, new.live_from))
 
     def abort(self, new: StreamInfo) -> None:
         old, held = self.old, self.held
@@ -363,11 +364,13 @@ class ListenV2Strategy(HandoffStrategy):
         dropped_old = sum(len(_words(m)) for m in self.held if m.get("event") == "EndOfTurn")
         agreement = self.tracker.seconds if self.tracker is not None else 0.0
         agreed = self.mode is Mode.STRICT and reason.startswith("end of turn")
+        old_final, new_final = self.a_window_end, self.b_window_end
         self._reset_handoff()
         self.handoffs += 1
         self.renumber = True
         info = CutoverInfo(anchor=r6(anchor), reason=reason, agreed=agreed, agreement=round(agreement, 1),
-                           dropped_old=dropped_old, dropped_new=dropped_new)
+                           dropped_old=dropped_old, dropped_new=dropped_new, old_final=old_final,
+                           new_final=new_final)
         for msg in emit:
             self._finish_emit(new, msg, None)
         self.host.cutover(info)

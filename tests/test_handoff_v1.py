@@ -257,7 +257,7 @@ class TestDiarization:
         assert s.ht.handoff_count >= 3
         assert_continuous(s, check_speakers=True)
         lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #")]
-        mapping = ast.literal_eval(lines[0].split("speaker_map=")[1])
+        mapping = ast.literal_eval(lines[0].split("speaker_map=")[1].split(";")[0])
         assert mapping == {1: 0, 2: 1, 0: 2}  # inverse of the new stream's permutation
 
     async def test_new_speaker_after_handoff_gets_fresh_id(self):

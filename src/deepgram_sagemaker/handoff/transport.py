@@ -156,7 +156,7 @@ class HandoffTransport(SageMakerTransport):
         logger.info(
             "handoff #%d: %s after %.1fs of overlap, agreement %.1fs/%.1fs; stream %d (age %.1fs) -> "
             "stream %d (age %.1fs, audio offset %.3fs); anchor=%.3fs reason=%s matched=%d/%d words "
-            "dropped_old=%d dropped_new=%d speaker_map=%s",
+            "dropped_old=%d dropped_new=%d speaker_map=%s; final results behind live audio: old %.2fs, new %.2fs",
             self.handoff_count,
             "agreed" if info.agreed else "forced",
             now - new.primed_at,
@@ -174,6 +174,8 @@ class HandoffTransport(SageMakerTransport):
             info.dropped_old,
             info.dropped_new,
             info.speaker_map,
+            max(0.0, self.audio_seconds - info.old_final),
+            max(0.0, self.audio_seconds - info.new_final),
         )
         if not old.ended:
             old.enqueue(_CLOSE_STREAM)
@@ -323,6 +325,7 @@ class HandoffTransport(SageMakerTransport):
             return
         s.offset_bytes = cut.offset
         s.info.offset = cut.shift
+        s.info.live_from = parser.seconds
         s.forwarder = parser.forwarder(cut)
         for cfg in self._configure_history:
             s.enqueue(cfg)

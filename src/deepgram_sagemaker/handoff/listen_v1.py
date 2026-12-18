@@ -108,7 +108,8 @@ class ListenV1Strategy(HandoffStrategy):
         self._reset_handoff()
         self.old, self.new = old, new
         self.mode = Mode.STRICT
-        self.tracker = AgreementTracker(new.offset + EDGE_SECONDS)
+        # Agreement counts only audio both streams got live, not the pre-roll.
+        self.tracker = AgreementTracker(max(new.offset + EDGE_SECONDS, new.live_from))
 
     def abort(self, new: StreamInfo) -> None:
         old, held = self.old, self.held
@@ -400,6 +401,7 @@ class ListenV1Strategy(HandoffStrategy):
                 if msg.get("timestamp", 0.0) >= anchor:
                     out.append(msg)
         agreement = self.tracker.seconds if self.tracker is not None else 0.0
+        old_final, new_final = self.committed_end, self.b_coverage
         self._reset_handoff()
         self.handoffs += 1
         info = CutoverInfo(
@@ -412,6 +414,8 @@ class ListenV1Strategy(HandoffStrategy):
             speaker_map=spk.mapping if self.diarize else None,
             dropped_old=dropped_old,
             dropped_new=dropped_new,
+            old_final=old_final,
+            new_final=new_final,
         )
         for msg in out:
             self._finish_emit(new, msg, None)

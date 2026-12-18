@@ -81,7 +81,7 @@ All time-based fields are `float` seconds (matching `asyncio` convention).
 | `max_stream_duration` | No | `1500.0` | Stream age (wall clock) by which the handoff is done, at the latest. Must be below `1800` (the SageMaker limit). |
 | `handoff_agreement` | No | `30.0` | Seconds of audio the old and new streams must agree on, without a break, before the cut. Any mismatch restarts the count. Must be `<= handoff_max_overlap`. |
 | `handoff_max_overlap` | No | `120.0` | Seconds both streams may run before the cut is forced, if they have not agreed by then. The next stream opens at stream age `max_stream_duration - handoff_max_overlap - 15`. |
-| `handoff_preroll` | No | `5.0` | Seconds of recent audio replayed to the next stream when it opens, so it has context. |
+| `handoff_preroll` | No | `5.0` | Seconds of recent audio replayed to the next stream when it opens, so it has context. Keep it short: the new stream works through it at about real time. |
 | `handoff_drain_timeout` | No | `10.0` | Max time to wait for the old stream to return its last messages and close. |
 
 ### High-concurrency notes
@@ -201,12 +201,32 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
 
 **Limits.**
 
-- Audio must be uncompressed so it can be split at any byte: raw `linear16`,
-  `linear32`, `mulaw` or `alaw` with `encoding` and `sample_rate` in the
-  request, or a WAV file (PCM, mu-law or A-law), whose header is detected on
-  the first bytes. For compressed or other containerized audio (Opus, FLAC,
-  MP3, Ogg, ...) and for `multichannel=true`, the handoff is turned off with a
-  warning and the stream ends at the SageMaker limit as before.
+- The transport must know where the audio can be split, so it parses the
+  audio as it is sent. Supported:
+
+  | Audio | How the next stream starts |
+  |---|---|
+  | raw `linear16`, `linear32`, `mulaw`, `alaw`, `g729` (`encoding` + `sample_rate`) | at any frame |
+  | WAV (PCM, mu-law, A-law) | raw-audio parameters instead of a second header |
+  | MP3, AAC in ADTS | at a frame (no header needed) |
+  | AMR-NB/WB (`#!AMR` file or `encoding=amr-nb\|amr-wb`) | `#!AMR` magic (if any), then a frame |
+  | Ogg Opus, Vorbis, FLAC, Speex (also `encoding=ogg-opus`) | header pages, then pages renumbered with granule positions relative to the cut |
+  | FLAC (also `encoding=flac`) | `fLaC` + metadata (total length and MD5 cleared), then frames renumbered from zero |
+  | WebM/Matroska, one audio track | EBML header, Info (without Duration) and Tracks, then Clusters with timecodes relative to the cut |
+  | raw Opus (`encoding=opus`, not Ogg) | at a packet; each message must carry exactly one packet |
+
+  Containers are detected from the first bytes and keep the application's
+  query string. Raw `speex` (its packets carry no length), MP4/M4A, AIFF,
+  chained or multiplexed Ogg, and `multichannel=true` turn the handoff off
+  with a warning; the stream then ends at the SageMaker limit as before.
+- For compressed audio, the new stream's timeline can be off by up to one
+  codec frame (decoder priming, the MP3 bit reservoir, Vorbis block overlap;
+  about 20-60 ms). WebM is cut at Cluster starts, so its pre-roll can be
+  longer than `handoff_preroll`. A FLAC stream reaches the new stream one
+  frame late, because a FLAC frame is complete only when the next one starts.
+- Keep `handoff_preroll` short. In live tests the API worked through a 30 s
+  pre-roll at about real time, so the new stream lagged by that much and
+  could not reach agreement before `handoff_max_overlap`.
 - Text-to-speech (`speak`) does not hand off yet. Strategies are selected by
   request path (`deepgram_sagemaker.handoff.register_strategy`), so one can be
   added later.
@@ -223,9 +243,15 @@ like one stream, but these differences remain:
   to 4 seconds (until the new stream's results reach the same point), so
   results can arrive a little later than usual around a cut. Interim results
   in that time are dropped.
-- Words near the cut come from two different streams. They can differ
-  slightly from what a single stream would have returned (a different word or
-  punctuation choice), as two runs of the same model can.
+- After a handoff, the words come from a stream that started with only the
+  pre-roll as context. On the same audio, two single streams return the
+  same words, but a stream that starts mid-session can transcribe some
+  passages differently from one that has run since the start. In live tests
+  on hard, old radio audio (6 minutes, 9 handoffs at test settings) that was
+  41 of 1389 words (about 3 %), mostly away from the cuts; on clear speech
+  it was 0. At the cut itself the two streams agree, and no word is lost or
+  repeated. With the default settings a handoff happens about every 23
+  minutes, so far fewer passages are affected.
 - The session `Metadata` has an extra `handoff` field.
 - A speaker who is silent for the whole overlap gets a new speaker id when
   they speak again.

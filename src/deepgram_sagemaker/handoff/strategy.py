@@ -43,6 +43,7 @@ class StreamInfo:
     offset: float  # global audio time, in seconds, of the stream's first byte
     role: Role
     suppress_acks: int = 0  # Configure replies to hide (from replayed Configure messages)
+    live_from: float = 0.0  # global audio time from which the stream gets live audio (after its pre-roll)
     state: dict[str, Any] = field(default_factory=dict)  # strategy-owned scratch space
 
 
@@ -59,6 +60,8 @@ class CutoverInfo:
     speaker_map: dict[int, int] | None = None
     dropped_old: int = 0
     dropped_new: int = 0
+    old_final: float = 0.0  # audio time the old stream's final results reached
+    new_final: float = 0.0  # audio time the new stream's final results reached
 
 
 class HandoffHost(Protocol):
