@@ -846,7 +846,11 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         prev = [w for w in handoff.words if w.end <= t + 0.5]
         nxt = [w for w in handoff.words if prev and w.start >= prev[-1].end - 1e-6]
         if prev and nxt and base is not None:
-            missing = [w for w in base.words if prev[-1].end + 0.05 < (w.start + w.end) / 2 < nxt[0].start - 0.05]
+            # Timestamps jitter between streams: a baseline word in the gap is
+            # missing only if the handoff has no word with that text nearby.
+            missing = [w for w in base.words if prev[-1].end + 0.05 < (w.start + w.end) / 2 < nxt[0].start - 0.05
+                       and not any(_norm(h.text) == _norm(w.text) for h in _window(handoff.words, w.start - 1.0,
+                                                                                    w.end + 1.0))]
             print(f"   gap at anchor {nxt[0].start - prev[-1].end:.2f}s; baseline words inside it: "
                   f"{[w.text for w in missing] or 'none'}; repeated words: {dups or 'none'}")
             if missing:
