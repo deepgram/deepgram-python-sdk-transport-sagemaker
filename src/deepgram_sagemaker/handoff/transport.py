@@ -4,11 +4,15 @@ SageMaker closes a bidirectional stream after 30 minutes. The
 :class:`HandoffTransport` presents one transport to the SDK and owns one or
 more inner :class:`~deepgram_sagemaker.transport.SageMakerTransport` streams:
 
-1. The application talks to the *primary* stream. Every audio byte is counted
-   (see :mod:`.audio`) and the most recent seconds are kept in a ring buffer.
-2. When the primary stream is ``max_stream_duration - handoff_window`` old, a
-   *candidate* stream is opened (pre-warm). It receives the buffered
-   pre-roll audio, then the live audio in parallel with the primary stream.
+1. The application talks to the *primary* stream. An audio parser for the
+   container or codec (see :mod:`.formats`) tracks the audio time and the
+   points where a new stream can start; the most recent seconds of bytes are
+   kept in a ring buffer.
+2. When the primary stream is ``max_stream_duration - handoff_max_overlap -
+   15`` seconds old, a *candidate* stream is opened (pre-warm). It receives
+   the stream header (if the format has one), the buffered pre-roll audio
+   from a frame or page boundary, then the live audio in parallel with the
+   primary stream.
 3. The strategy for the API (see :mod:`.strategy`) aligns the results of the
    two streams, picks an anchor, emits the old stream's results up to the
    anchor and the new stream's results after it, and calls :meth:`cutover`.
@@ -28,14 +32,8 @@ from typing import Any, Callable
 
 from ..config import SageMakerConfig
 from ..transport import SageMakerTransport, _summarize, logger
-from .audio import (
-    AudioFormat,
-    AudioRing,
-    format_from_query,
-    parse_wav_header,
-    query_params,
-    with_raw_format,
-)
+from .audio import AudioFormat, AudioRing, query_params
+from .formats import AudioParser, Forwarder, parser_for
 from .strategy import CutoverInfo, HandoffStrategy, Mode, Role, StreamInfo, strategy_for
 
 # Delay before trying again when the candidate stream fails to open.
@@ -56,6 +54,7 @@ class _Stream:
         self.info = info
         self.started = started
         self.offset_bytes = 0
+        self.forwarder: Forwarder = Forwarder()
         self.queue: asyncio.Queue[tuple[Any, asyncio.Future[None] | None]] = asyncio.Queue()
         self.writer: asyncio.Task[None] | None = None
         self.reader: asyncio.Task[None] | None = None
@@ -101,21 +100,17 @@ class HandoffTransport(SageMakerTransport):
         self._strategy: HandoffStrategy = (
             factory(self, self._params) if factory is not None else HandoffStrategy(self, self._params)
         )
-        self._format, reason = format_from_query(self._params)
+        parser, reason = parser_for(self._params)
+        self._parser: AudioParser | None = parser
         if reason is None and factory is None:
             reason = f"no handoff strategy for {invocation_path}"
         if reason is None:
             reason = self._strategy.unsupported_reason()
         self._disabled_reason: str | None = None
-        self._sniff: bytearray | None = None
-        self._wav = False
-        self._ring: AudioRing | None = None
+        self._ring: AudioRing | None = AudioRing(0)
+        self._format_logged = False
         if reason is not None:
             self._disable(reason)
-        elif self._format is None:
-            self._sniff = bytearray()
-        else:
-            self._init_ring()
 
         self._out: asyncio.Queue[Any] = asyncio.Queue()
         self._eof = False
@@ -196,43 +191,37 @@ class HandoffTransport(SageMakerTransport):
                     "SageMaker limit of 30 minutes",
                     reason,
                 )
-        self._sniff = None
+        self._parser = None
         self._ring = None
 
-    def _init_ring(self) -> None:
-        assert self._format is not None
-        cap = int((self._config.handoff_preroll + 2.0) * self._format.bytes_per_second)
-        self._ring = AudioRing(cap)
-
     def _account_audio(self, raw: bytes) -> None:
-        if self._disabled_reason is not None:
+        parser, ring = self._parser, self._ring
+        if self._disabled_reason is not None or parser is None or ring is None:
             return
-        if self._sniff is not None:
-            self._sniff += raw
-            fmt, data_offset, reason = parse_wav_header(bytes(self._sniff))
-            if reason is not None:
-                self._disable(reason)
-                return
-            if fmt is None or data_offset is None:
-                return
-            self._format, self._wav = fmt, True
-            pcm = bytes(self._sniff[data_offset:])
-            self._sniff = None
-            self._init_ring()
-            assert self._ring is not None
-            self._ring.append(pcm)
-            logger.info("stream handoff: WAV audio detected (%s, %d Hz, %d ch)", fmt.encoding, fmt.sample_rate,
-                        fmt.channels)
+        ring.append(raw)
+        try:
+            parser.feed(raw)
+        except Exception as exc:  # noqa: BLE001 -- a parser bug must not break the session
+            logger.exception("stream handoff: audio parser failed")
+            self._disable(f"audio parser failed: {_summarize(exc)}")
             return
-        if self._ring is not None:
-            self._ring.append(raw)
+        if parser.reason is not None:
+            self._disable(parser.reason)
+            return
+        if parser.ready and not self._format_logged:
+            self._format_logged = True
+            logger.info("stream handoff: audio is %s", parser.describe())
+        # Keep the pre-roll plus a margin; never drop bytes a candidate may still need.
+        keep = parser.keep_from(self._config.handoff_preroll + 2.0)
+        if self._candidate is not None:
+            keep = min(keep, self._candidate.offset_bytes)
+        ring.trim(keep)
+        parser.prune(ring.start)
 
     @property
     def audio_seconds(self) -> float:
-        """Audio sent so far, in seconds (0 when the format is unknown)."""
-        if self._ring is None or self._format is None:
-            return 0.0
-        return self._ring.end / self._format.bytes_per_second
+        """Audio sent so far, in seconds (0 until the format is known)."""
+        return self._parser.seconds if self._parser is not None else 0.0
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -283,7 +272,8 @@ class HandoffTransport(SageMakerTransport):
         if (
             self._candidate is None
             and not self._connecting
-            and self._format is not None
+            and self._parser is not None
+            and self._parser.ready
             and age >= open_at
             and now >= self._next_attempt
         ):
@@ -293,9 +283,9 @@ class HandoffTransport(SageMakerTransport):
             self._strategy.evaluate(self._mode(age))
 
     async def _open_candidate(self) -> None:
-        assert self._primary is not None and self._format is not None and self._ring is not None
+        assert self._primary is not None and self._parser is not None and self._ring is not None
         index = len(self._streams)
-        qs = with_raw_format(self.query_string, self._format) if self._wav else self.query_string
+        qs = self._parser.next_query(self.query_string)
         s = _Stream(self._inner_factory(qs), StreamInfo(index, 0.0, Role.CANDIDATE), self.now())
         primary = self._primary
         logger.info(
@@ -319,33 +309,50 @@ class HandoffTransport(SageMakerTransport):
             self._spawn(self._close_inner(s))
             return
         self._connecting = False
-        if self._closed or self._app_closed or self._disabled_reason is not None or self._primary is not primary:
+        parser, ring = self._parser, self._ring
+        if (self._closed or self._app_closed or self._disabled_reason is not None or self._primary is not primary
+                or parser is None or ring is None):
             self._spawn(self._close_inner(s))
             return
         # Synchronous from here on: no audio can interleave with the pre-roll.
-        fmt, ring = self._format, self._ring
-        bps = fmt.bytes_per_second
-        start = max(primary.offset_bytes, ring.end - int(self._config.handoff_preroll * bps), ring.start)
-        start = -(-start // fmt.frame_bytes) * fmt.frame_bytes  # round up to a whole frame
-        s.offset_bytes = start
-        s.info.offset = start / bps
+        cut = parser.cut(max(primary.offset_bytes, ring.start), parser.seconds - self._config.handoff_preroll)
+        if cut is None:
+            logger.info("stream handoff: no point to start stream %d yet; retrying in 1s", index)
+            self._next_attempt = self.now() + 1.0
+            self._spawn(self._close_inner(s))
+            return
+        s.offset_bytes = cut.offset
+        s.info.offset = cut.shift
+        s.forwarder = parser.forwarder(cut)
         for cfg in self._configure_history:
             s.enqueue(cfg)
             s.info.suppress_acks += 1
-        preroll = ring.slice_from(start)
-        for i in range(0, len(preroll), PREROLL_CHUNK_BYTES):
-            s.enqueue(preroll[i:i + PREROLL_CHUNK_BYTES])
+        header = parser.header()
+        if header:
+            s.enqueue(header)
+        preroll_bytes = 0
+        for chunk in ring.chunks_from(cut.offset):
+            data = s.forwarder.push(chunk)
+            preroll_bytes += len(chunk)
+            if parser.message_framed:
+                s.enqueue(data)
+                continue
+            for i in range(0, len(data), PREROLL_CHUNK_BYTES):
+                s.enqueue(data[i:i + PREROLL_CHUNK_BYTES])
         self._streams.append(s)
         self._candidate = s
         s.primed_at = self.now()
         s.writer = self._spawn(self._write_loop(s))
         s.reader = self._spawn(self._read_loop(s))
         logger.info(
-            "stream handoff: stream %d open after %.2fs; audio offset %.3fs, pre-roll %.2fs, replayed %d Configure",
+            "stream handoff: stream %d open after %.2fs; audio offset %.3fs, pre-roll %.2fs (%d bytes, "
+            "header %d bytes), replayed %d Configure",
             index,
             self.now() - s.started,
             s.info.offset,
-            len(preroll) / bps,
+            parser.seconds - cut.time,
+            preroll_bytes,
+            len(header),
             len(self._configure_history),
         )
         self._strategy.begin(primary.info, s.info)
@@ -518,10 +525,22 @@ class HandoffTransport(SageMakerTransport):
         candidate = self._candidate
         if isinstance(data, (bytes, bytearray)):
             raw = bytes(data)
+            if not raw:
+                fut = primary.enqueue(raw, want_result=True)
+                assert fut is not None
+                await fut
+                return
             self._account_audio(raw)
-            fut = primary.enqueue(raw, want_result=True)
             if candidate is not None:
-                candidate.enqueue(raw)
+                cand_data = candidate.forwarder.push(raw)
+                if cand_data:
+                    candidate.enqueue(cand_data)
+            # A forwarder may hold bytes until a page or frame is complete.
+            # Never send an empty message: the API reads it as end of stream.
+            data = primary.forwarder.push(raw)
+            if not data:
+                return
+            fut = primary.enqueue(data, want_result=True)
             assert fut is not None
             await fut
             return
@@ -536,6 +555,9 @@ class HandoffTransport(SageMakerTransport):
             self._app_closed = True
             if candidate is not None:
                 self._abort_candidate("application closed the stream", retry=False)
+            rest = primary.forwarder.flush()
+            if rest:
+                primary.enqueue(rest)
         elif msg_type == "Configure":
             self._configure_history.append(text)
             if candidate is not None:

@@ -6,7 +6,8 @@ per-API strategies reconcile the results of two streams.
 
 from __future__ import annotations
 
-from .audio import format_from_query, query_params
+from .audio import query_params
+from .formats import static_reason
 from .listen_v1 import ListenV1Strategy
 from .listen_v2 import ListenV2Strategy
 from .strategy import (
@@ -27,12 +28,12 @@ register_strategy("v2/listen", ListenV2Strategy)
 
 def handoff_unsupported_reason(invocation_path: str, query_string: str) -> str | None:
     """Why a session with this path and query cannot use the handoff, or
-    ``None`` when it can. WAV detection happens later, on the first audio."""
+    ``None`` when it can. Containers are detected later, on the first audio."""
     factory = strategy_for(invocation_path)
     if factory is None:
         return f"no handoff strategy for {invocation_path}"
     params = query_params(query_string)
-    _, reason = format_from_query(params)
+    reason = static_reason(params)
     if reason is not None:
         return reason
     if factory is ListenV1Strategy and params.get("multichannel", "").lower() in ("true", "1", "yes"):

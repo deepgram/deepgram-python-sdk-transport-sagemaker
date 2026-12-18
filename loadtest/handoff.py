@@ -268,22 +268,18 @@ def _collect(run: Run, msg: Any, api: str) -> None:
 
 
 async def _stream(client: AsyncDeepgramClient, factory: _Factory, mode: str, run: Run, args: argparse.Namespace,
-                  pcm: bytes, header: bytes, fmt: tuple[int, int], start_at: float) -> None:
+                  audio: Audio, start_at: float) -> None:
     try:
-        await _stream_inner(client, factory, mode, run, args, pcm, header, fmt, start_at)
+        await _stream_inner(client, factory, mode, run, args, audio, start_at)
     except Exception as exc:  # noqa: BLE001 -- reported in the summary
         run.errors.append(f"{type(exc).__name__}: {exc}")
 
 
 async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: str, run: Run,
-                        args: argparse.Namespace, pcm: bytes, header: bytes, fmt: tuple[int, int],
-                        start_at: float) -> None:
-    sample_rate, channels = fmt
-    opts: dict[str, Any] = {"model": args.model}
-    if not args.send_wav:
-        opts.update(encoding="linear16", sample_rate=str(sample_rate))
-        if args.api == "listen-v1":
-            opts["channels"] = str(channels)
+                        args: argparse.Namespace, audio: Audio, start_at: float) -> None:
+    opts: dict[str, Any] = {"model": args.model, **audio.params}
+    if args.api == "listen-v2":
+        opts.pop("channels", None)
     if args.api == "listen-v1":
         opts.update(interim_results="true", punctuate="true", smart_format="false")
         if args.language:
@@ -300,18 +296,15 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
                 _collect(run, raw, args.api)
 
         rtask = asyncio.create_task(reader())
-        bytes_per_chunk = int(sample_rate * CHUNK_SECONDS) * 2 * channels
         await asyncio.sleep(max(0.0, start_at - time.monotonic()))
         t0 = time.monotonic()
-        if args.send_wav:
-            await conn.send_media(header)
-        n = 0
-        for i in range(0, len(pcm), bytes_per_chunk):
-            await conn.send_media(pcm[i:i + bytes_per_chunk])
-            n += 1
-            delay = t0 + n * CHUNK_SECONDS / args.speed - time.monotonic()
+        # Paced by audio time, not bytes: each message is sent when the audio
+        # it carries is due.
+        for at, data in audio.messages:
+            delay = t0 + at / args.speed - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
+            await conn.send_media(data)
         await conn.send_close_stream()
         try:
             await asyncio.wait_for(rtask, timeout=60)
@@ -319,6 +312,105 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
             run.errors.append("timed out waiting for the stream to finish")
         except Exception as exc:  # noqa: BLE001
             run.errors.append(f"{type(exc).__name__}: {exc}")
+
+
+@dataclass
+class Audio:
+    """What every run sends: query parameters and timed messages."""
+
+    params: dict[str, str]
+    messages: list[tuple[float, bytes]]  # (audio time at which to send, bytes)
+    seconds: float
+    label: str
+
+
+# ffmpeg output arguments for each --audio-format.
+FORMATS = {
+    "mp3": ["-c:a", "libmp3lame", "-b:a", "64k", "-f", "mp3"],
+    "aac": ["-c:a", "aac", "-b:a", "64k", "-f", "adts"],
+    "ogg-opus": ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"],
+    "ogg-vorbis": ["-c:a", "libvorbis", "-f", "ogg"],
+    "ogg-flac": ["-c:a", "flac", "-f", "ogg"],
+    "flac": ["-c:a", "flac", "-f", "flac"],
+    "webm-opus": ["-c:a", "libopus", "-b:a", "32k", "-f", "webm"],
+    "mka-vorbis": ["-c:a", "libvorbis", "-f", "matroska"],
+    "raw-opus": ["-c:a", "libopus", "-b:a", "32k", "-f", "ogg"],  # sent as one packet per message
+}
+
+
+def _build_audio(args: argparse.Namespace, pcm: bytes, sample_rate: int) -> Audio:
+    seconds = len(pcm) / (2 * sample_rate)
+    fmt = args.audio_format
+    if fmt == "pcm":
+        step = int(sample_rate * CHUNK_SECONDS) * 2
+        msgs = [(i / (2 * sample_rate), pcm[i:i + step]) for i in range(0, len(pcm), step)]
+        return Audio({"encoding": "linear16", "sample_rate": str(sample_rate), "channels": "1"}, msgs, seconds,
+                     f"raw linear16 {sample_rate} Hz")
+    if fmt == "wav":
+        step = int(sample_rate * CHUNK_SECONDS) * 2
+        msgs = [(0.0, _wav_header(sample_rate, 1))]
+        msgs += [(i / (2 * sample_rate), pcm[i:i + step]) for i in range(0, len(pcm), step)]
+        return Audio({}, msgs, seconds, "WAV")
+    data = _encode(args, pcm, sample_rate, FORMATS[fmt])
+    if fmt == "raw-opus":
+        msgs = []
+        t = 0.0
+        from deepgram_sagemaker.handoff.formats.opus import opus_packet_seconds
+
+        for pkt in _ogg_packets(data)[2:]:
+            msgs.append((t, pkt))
+            t += opus_packet_seconds(pkt) or 0.02
+        return Audio({"encoding": "opus", "sample_rate": "48000"}, msgs, seconds, "raw Opus packets")
+    # Containers: cut the bytes into ~0.1 s messages at the parser's marks,
+    # and send each when its audio is due. Header bytes go first.
+    from deepgram_sagemaker.handoff.formats import DetectingParser
+
+    parser = DetectingParser()
+    parser.feed(data)
+    inner = parser.inner
+    if parser.reason or inner is None:
+        raise SystemExit(f"cannot parse the {fmt} audio: {parser.reason}")
+    marks = list(inner._marks)
+    msgs = []
+    pos = 0
+    next_at = 0.0
+    for offset, t, _ in marks:
+        if t >= next_at and offset > pos:
+            msgs.append((max(0.0, t - CHUNK_SECONDS), data[pos:offset]))
+            pos = offset
+            next_at = t + CHUNK_SECONDS
+    msgs.append((parser.seconds, data[pos:]))
+    return Audio({}, msgs, seconds, f"{fmt} ({len(data)} bytes, {parser.describe()})")
+
+
+def _encode(args: argparse.Namespace, pcm: bytes, sample_rate: int, out_args: list[str]) -> bytes:
+    import shutil
+    import subprocess
+
+    ffmpeg = args.ffmpeg or shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise SystemExit("--audio-format needs ffmpeg (on PATH or --ffmpeg)")
+    r = subprocess.run([ffmpeg, "-v", "error", "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "-",
+                        *out_args, "-"], input=pcm, capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit(f"ffmpeg failed: {r.stderr.decode(errors='replace')[:500]}")
+    return r.stdout
+
+
+def _ogg_packets(data: bytes) -> list[bytes]:
+    packets, cur, pos = [], b"", 0
+    while pos + 27 <= len(data):
+        nseg = data[pos + 26]
+        lacing = data[pos + 27:pos + 27 + nseg]
+        body = pos + 27 + nseg
+        for v in lacing:
+            cur += data[body:body + v]
+            body += v
+            if v < 255:
+                packets.append(cur)
+                cur = b""
+        pos = body
+    return packets
 
 
 def _norm(text: str) -> str:
@@ -641,12 +733,16 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                     side = "before" if (bb or hh)[0].start < t else "after"
                     print(f"      {op:7} {side:6} baseline [{_fmt_plain(bb)}] {label} [{_fmt_plain(hh)}]")
         if raw_streams and i < len(raw_streams):
-            # The seam: on the audio both streams transcribed near the cut
-            # (B from its offset, A until it stopped getting audio), do they
-            # say the same words?
-            a_end = max((w.end for w in raw_streams[i - 1]), default=t)
-            lo_s, hi_s = max(t - 5, raw_offsets.get(i, 0.0) + 1.0), min(t + 5, a_end - 1.0)
+            # The seam: on the audio up to the cut that both streams
+            # transcribed (B from a few seconds after its offset), do they say
+            # the same words? After the cut only B's words are used.
+            lo_s, hi_s = max(t - 5, raw_offsets.get(i, 0.0) + 3.0), t + 0.3
             ops = _diff_ops(_window(raw_streams[i - 1], lo_s, hi_s), _window(raw_streams[i], lo_s, hi_s))
+            # A word whose midpoint sits on the window edge can fall inside on
+            # one stream and outside on the other: not a disagreement.
+            ops = [o for o in ops if not all(
+                min(abs((w.start + w.end) / 2 - lo_s), abs((w.start + w.end) / 2 - hi_s)) < 0.4
+                for w in o[1] + o[2])]
             seam_total.append(len(ops))
             print(f"   stream {i - 1} vs stream {i} on audio both transcribed ({lo_s:.1f}-{hi_s:.1f}s): "
                   f"{len(ops)} diffs")
@@ -654,12 +750,15 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                 print(f"      {op:7} stream {i - 1} [{_fmt_plain(bb)}] stream {i} [{_fmt_plain(hh)}]")
         before = _window(handoff.words, t - 2, t)
         after = _window(handoff.words, t, t + 2)
-        # A repeat counts only if the baseline does not repeat there too.
-        base_near = [_norm(w.text) for w in _window(base.words, t - 2, t + 2)] if base is not None else []
-        base_pairs = set(zip(base_near, base_near[1:]))
+        # A repeat counts only if the handoff has the word more often around
+        # the cut than the baseline (real speech repeats words too).
+        from collections import Counter
+
+        base_near = Counter(_norm(w.text) for w in _window(base.words, t - 2, t + 2)) if base is not None else Counter()
+        hand_near = Counter(_norm(w.text) for w in _window(handoff.words, t - 2, t + 2))
         dups = [(a.text, b.text) for a in before[-2:] for b in after[:2]
                 if _norm(a.text) == _norm(b.text) and abs(b.start - a.start) < 1.0
-                and (_norm(a.text), _norm(b.text)) not in base_pairs]
+                and hand_near[_norm(a.text)] > base_near[_norm(a.text)]]
         dup_total += len(dups)
         prev = [w for w in handoff.words if w.end <= t + 0.5]
         nxt = [w for w in handoff.words if prev and w.start >= prev[-1].end - 1e-6]
@@ -764,9 +863,9 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
 
 async def _amain(args: argparse.Namespace) -> int:
     pcm, sample_rate = _load_audio(args)
-    channels = 1
-    header = _wav_header(sample_rate, channels)
-
+    if args.send_wav and args.audio_format == "pcm":
+        args.audio_format = "wav"
+    audio = _build_audio(args, pcm, sample_rate)
     cloud_key = os.environ.get("DEEPGRAM_API_KEY") if args.cloud else None
     if args.cloud and not cloud_key:
         raise SystemExit("--cloud needs DEEPGRAM_API_KEY")
@@ -791,7 +890,7 @@ async def _amain(args: argparse.Namespace) -> int:
     handoff = Run("handoff")
     base = None if args.no_baseline else Run("baseline")
     control = None if (args.no_baseline or args.no_control) else Run("baseline2")
-    print(f"streaming {len(pcm) / (2 * channels * sample_rate):.1f}s of audio ({sample_rate} Hz, {channels} ch) "
+    print(f"streaming {audio.seconds:.1f}s of audio as {audio.label} in {len(audio.messages)} messages "
           f"at {args.speed}x; api={args.api} model={args.model} diarize={args.diarize} "
           f"max_stream_duration={args.max_stream_duration}s agreement={args.agreement}s "
           f"max_overlap={args.max_overlap}s target={'cloud' if args.cloud else endpoint}")
@@ -806,8 +905,7 @@ async def _amain(args: argparse.Namespace) -> int:
         runs.append(("baseline", control))
     tasks = []
     for mode, run in runs:
-        tasks.append(asyncio.create_task(_stream(client, factory, mode, run, args, pcm, header,
-                                                 (sample_rate, channels), start_at)))
+        tasks.append(asyncio.create_task(_stream(client, factory, mode, run, args, audio, start_at)))
         await asyncio.sleep(1.0)
     await asyncio.gather(*tasks)
     reference = Path(args.reference).read_text() if args.reference else None
@@ -877,7 +975,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="with --diarize: minimum share of aligned words whose labels match the baseline")
     p.add_argument("--preroll", type=float, default=5.0)
     p.add_argument("--speed", type=float, default=1.0, help="pacing multiplier (1.0 = real time)")
-    p.add_argument("--send-wav", action="store_true", help="send the WAV header instead of raw parameters")
+    p.add_argument("--send-wav", action="store_true", help="same as --audio-format wav")
+    p.add_argument("--audio-format", default="pcm", choices=["pcm", "wav", *FORMATS],
+                   help="how to send the audio: raw linear16 (default), WAV, or encoded with ffmpeg; "
+                        "containers are sent without encoding parameters, raw-opus as one packet per message")
+    p.add_argument("--ffmpeg", help="ffmpeg binary for --audio-format (default: ffmpeg on PATH)")
     p.add_argument("--no-baseline", action="store_true")
     p.add_argument("--no-control", action="store_true",
                    help="skip the second single-stream run (baseline2) that measures the nondeterminism floor")

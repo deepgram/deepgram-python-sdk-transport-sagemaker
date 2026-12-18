@@ -1,17 +1,8 @@
-"""Audio clock and ring buffer for stream handoff.
+"""Shared audio helpers for stream handoff: raw-audio formats, WAV header
+parsing, query-string helpers, and the ring buffer of recent bytes.
 
-The handoff needs to know, for every byte the application sends, which point
-of the audio timeline it belongs to. That is only possible for uncompressed
-audio, where the byte rate is fixed:
-
-* raw audio described by the query string (``encoding`` = ``linear16``,
-  ``linear32``, ``mulaw`` or ``alaw`` plus ``sample_rate`` and ``channels``);
-* a WAV container (no ``encoding`` parameter) carrying PCM, mu-law or A-law
-  audio. The header is parsed from the first bytes, and the next stream is
-  opened with explicit raw-audio parameters instead of a second header.
-
-Compressed or other containerized audio (Opus, FLAC, Ogg, MP3, ...) cannot be
-split at an arbitrary byte, so the handoff is disabled for those sessions.
+The per-format parsers that track audio time and cut points live in
+:mod:`.formats`.
 """
 
 from __future__ import annotations
@@ -62,32 +53,6 @@ def with_raw_format(query_string: str, fmt: AudioFormat) -> str:
              if k not in ("encoding", "sample_rate", "channels")]
     pairs += [("encoding", fmt.encoding), ("sample_rate", str(fmt.sample_rate)), ("channels", str(fmt.channels))]
     return urlencode(pairs)
-
-
-def format_from_query(params: dict[str, str]) -> tuple[AudioFormat | None, str | None]:
-    """Decide what the query string says about the audio.
-
-    Returns ``(format, None)`` for raw audio, ``(None, None)`` when the audio
-    is containerized and must be sniffed, and ``(None, reason)`` when the
-    handoff cannot support the audio at all.
-    """
-    encoding = params.get("encoding")
-    if not encoding:
-        return None, None
-    encoding = encoding.lower()
-    if encoding not in RAW_BYTES_PER_SAMPLE:
-        return None, f"encoding={encoding} is compressed; audio cannot be split between streams"
-    try:
-        sample_rate = int(params.get("sample_rate", ""))
-    except ValueError:
-        return None, f"encoding={encoding} without a valid sample_rate"
-    try:
-        channels = int(params.get("channels", "1") or "1")
-    except ValueError:
-        return None, "invalid channels parameter"
-    if sample_rate <= 0 or channels <= 0:
-        return None, "sample_rate and channels must be positive"
-    return AudioFormat(encoding, sample_rate, channels), None
 
 
 def parse_wav_header(data: bytes) -> tuple[AudioFormat | None, int | None, str | None]:
@@ -144,9 +109,12 @@ def parse_wav_header(data: bytes) -> tuple[AudioFormat | None, int | None, str |
 
 
 class AudioRing:
-    """Keeps the most recent audio bytes, addressed by absolute byte offset."""
+    """Recent audio bytes, addressed by absolute byte offset. The chunks are
+    kept as sent, so message boundaries survive (raw Opus needs them)."""
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(self, capacity: int = 0) -> None:
+        # capacity > 0 drops the oldest chunks beyond that many bytes;
+        # 0 keeps everything until trim().
         self.capacity = max(0, capacity)
         self._chunks: deque[tuple[int, bytes]] = deque()
         self._size = 0
@@ -163,17 +131,29 @@ class AudioRing:
         self._chunks.append((self.end, data))
         self._size += len(data)
         self.end += len(data)
-        while self._chunks and self._size - len(self._chunks[0][1]) >= self.capacity:
+        if self.capacity:
+            while self._chunks and self._size - len(self._chunks[0][1]) >= self.capacity:
+                _, dropped = self._chunks.popleft()
+                self._size -= len(dropped)
+
+    def trim(self, offset: int) -> None:
+        """Drop whole chunks that end at or before ``offset``."""
+        while self._chunks and self._chunks[0][0] + len(self._chunks[0][1]) <= offset:
             _, dropped = self._chunks.popleft()
             self._size -= len(dropped)
 
-    def slice_from(self, offset: int) -> bytes:
-        """Bytes from absolute ``offset`` (clamped to what is held) to the end."""
+    def chunks_from(self, offset: int) -> list[bytes]:
+        """The chunks from absolute ``offset`` (clamped to what is held) to the
+        end; the first one is cut at ``offset``."""
         offset = max(offset, self.start)
-        out = bytearray()
+        out = []
         for chunk_start, chunk in self._chunks:
             chunk_end = chunk_start + len(chunk)
             if chunk_end <= offset:
                 continue
-            out += chunk[max(0, offset - chunk_start):]
-        return bytes(out)
+            out.append(chunk[max(0, offset - chunk_start):])
+        return out
+
+    def slice_from(self, offset: int) -> bytes:
+        """Bytes from absolute ``offset`` (clamped to what is held) to the end."""
+        return b"".join(self.chunks_from(offset))

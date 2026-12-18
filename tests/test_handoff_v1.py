@@ -179,7 +179,7 @@ class TestNoHandoff:
         assert t.invocation_path == "v1/listen"
 
     @pytest.mark.parametrize("url", [
-        "wss://host/v1/listen?model=nova-3&encoding=opus&sample_rate=48000",
+        "wss://host/v1/listen?model=nova-3&encoding=speex&sample_rate=16000",
         "wss://host/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=2&multichannel=true",
         "wss://host/v1/speak?model=aura-2",
     ])
