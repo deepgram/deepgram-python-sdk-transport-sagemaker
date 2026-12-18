@@ -153,6 +153,9 @@ class _Factory:
         self.handoff_cfg, self.base_cfg, self.cloud_key = handoff_cfg, base_cfg, cloud_key
         self.mode = "handoff"
         self.handoff: HandoffTransport | None = None
+        # Raw messages of each inner stream of the handoff session, by stream
+        # index, before the handoff transport rewrites them.
+        self.taps: list[list[dict[str, Any]]] = []
 
     def __call__(self, url: str, headers: dict) -> Any:
         from urllib.parse import urlparse
@@ -167,11 +170,47 @@ class _Factory:
                 return _WsTransport(path, q, key)
 
         if self.mode == "handoff":
-            self.handoff = HandoffTransport(self.handoff_cfg, path, qs, inner_factory=inner)
+            cfg = self.handoff_cfg
+
+            def make(q: str) -> Any:
+                return inner(q) if inner is not None else SageMakerTransport(cfg, path, q)
+
+            def tapped(q: str) -> Any:
+                self.taps.append([])
+                return _Tap(make(q), self.taps[-1])
+
+            self.handoff = HandoffTransport(self.handoff_cfg, path, qs, inner_factory=tapped)
             return self.handoff
         if inner is not None:
             return _CloudPlain(inner(qs))
         return SageMakerTransport(self.base_cfg, path, qs)
+
+
+class _Tap:
+    """Records the JSON messages an inner stream returns."""
+
+    def __init__(self, inner: Any, sink: list[dict[str, Any]]) -> None:
+        self.inner, self.sink = inner, sink
+
+    async def connect(self) -> None:
+        connect = getattr(self.inner, "connect", None)
+        if connect is not None:
+            await connect()
+
+    async def send(self, data: Any) -> None:
+        await self.inner.send(data)
+
+    async def recv(self) -> Any:
+        msg = await self.inner.recv()
+        if isinstance(msg, (str, bytes, bytearray)) and msg and (msg[:1] in ("{", b"{")):
+            try:
+                self.sink.append(json.loads(msg))
+            except ValueError:
+                pass
+        return msg
+
+    async def close(self) -> None:
+        await self.inner.close()
 
 
 class _CloudPlain:
@@ -448,8 +487,43 @@ def _expected_handoffs(audio_seconds: float, cfg: SageMakerConfig) -> tuple[int,
     return lo, hi
 
 
+def _stream_words(taps: list[list[dict[str, Any]]], logs: list[str]) -> list[list[W]]:
+    """Each inner stream's own final words (its own speaker labels), moved onto
+    the session timeline with the audio offset from the log."""
+    offsets = {0: 0.0}
+    for line in logs:
+        m = re.search(r"stream (\d+) open after [\d.]+s; audio offset ([\d.]+)s", line)
+        if m:
+            offsets[int(m.group(1))] = float(m.group(2))
+    out: list[list[W]] = []
+    for i, msgs in enumerate(taps):
+        off = offsets.get(i, 0.0)
+        ws: list[W] = []
+        for m in msgs:
+            if m.get("type") == "Results" and m.get("is_final"):
+                for w in (m.get("channel") or {}).get("alternatives", [{}])[0].get("words") or []:
+                    ws.append(W(w.get("punctuated_word") or w["word"], w["start"] + off, w["end"] + off,
+                                w.get("speaker")))
+        out.append(ws)
+    return out
+
+
+def _relabel_bound(pairs: list[tuple[W, W]]) -> tuple[int, int]:
+    """Most aligned words any relabeling of the handoff labels could make
+    agree with the baseline (each handoff label maps to its best baseline
+    label)."""
+    from collections import Counter
+
+    votes: Counter[tuple[int, int]] = Counter(
+        (h.speaker, b.speaker) for b, h in pairs if b.speaker is not None and h.speaker is not None)
+    best: dict[int, int] = {}
+    for (h, _), n in votes.items():
+        best[h] = max(best.get(h, 0), n)
+    return sum(best.values()), sum(votes.values())
+
+
 def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list[str], reference: str | None,
-            audio_seconds: float, cfg: SageMakerConfig) -> int:
+            audio_seconds: float, cfg: SageMakerConfig, taps: list[list[dict[str, Any]]] | None = None) -> int:
     print("=" * 78)
     handoff_lines = [line for line in logs if line.startswith("handoff #")]
     anchors = [float(m.group(1)) for line in handoff_lines for m in [re.search(r"anchor=([\d.]+)s", line)] if m]
@@ -582,6 +656,30 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                 sa, sn = _consistency(pairs, mapping, a, b)
                 segs.append(f"{a:.0f}-{b:.0f}s {sa}/{sn}")
             print("speaker consistency per stream segment: " + ", ".join(segs))
+            if taps:
+                # Separate the streams' own diarization from the remap: for
+                # each stream's segment, the best any relabeling of that
+                # stream's own labels could do, vs what the session got.
+                # Assumes stream k is primary from anchor k to anchor k+1 (no
+                # candidate abandoned mid-session).
+                raw = _stream_words(taps, logs)
+                print("per stream (own labels in its segment; session = after remap, bound = best relabeling):")
+                for k, (a, b) in enumerate(zip(bounds, bounds[1:])):
+                    if k >= len(raw):
+                        break
+                    seg = [w for w in raw[k] if a <= (w.start + w.end) / 2 < b]
+                    sp = _aligned([w for w in base.words if a <= (w.start + w.end) / 2 < b], seg)  # type: ignore[union-attr]
+                    bn, bt = _relabel_bound(sp)
+                    sa, sn = _consistency(pairs, mapping, a, b)
+                    labels = _speakers(seg, min_words=1)
+                    print(f"  stream {k} {a:.0f}-{b:.0f}s own labels {labels}: session {sa}/{sn}, bound {bn}/{bt}")
+                for i, t in enumerate(anchors, 1):
+                    if i >= len(raw):
+                        break
+                    fmt_r = lambda ws: " ".join(f"{w.text}[s{w.speaker}]" for w in ws)  # noqa: E731
+                    print(f"  cut {i} at {t:.2f}s")
+                    print(f"    stream {i - 1} own: {fmt_r(_window(raw[i - 1], t - 3, t + 3))}")
+                    print(f"    stream {i} own: {fmt_r(_window(raw[i], t - 3, t + 3))}")
             checks.append(("speaker consistency vs baseline", share >= args.min_speaker_consistency,
                            f"{agree}/{total} = {share:.4f} of aligned words (limit {args.min_speaker_consistency})"))
             checks.append(("no speaker label flip at a cutover", not flips, "; ".join(flips) or "none"))
@@ -654,7 +752,8 @@ async def _amain(args: argparse.Namespace) -> int:
     else:
         await tasks[0]
     reference = Path(args.reference).read_text() if args.reference else None
-    return _report(args, handoff, base, capture.lines, reference, len(pcm) / (2 * sample_rate), handoff_cfg)
+    return _report(args, handoff, base, capture.lines, reference, len(pcm) / (2 * sample_rate), handoff_cfg,
+                   factory.taps)
 
 
 def _load_audio(args: argparse.Namespace) -> tuple[bytes, int]:
