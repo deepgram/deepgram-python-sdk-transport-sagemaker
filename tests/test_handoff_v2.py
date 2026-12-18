@@ -52,6 +52,20 @@ def assert_turns_continuous(s: Session) -> None:
     assert len(starts) == len(set(starts))
 
 
+def test_merge_keeps_word_times_in_order():
+    from deepgram_sagemaker.handoff.listen_v2 import _merge
+
+    prefix = [{"word": "lot", "start": 306.16, "end": 306.30}, {"word": "to", "start": 306.32, "end": 306.40}]
+    msg = {"type": "TurnInfo", "audio_window_start": 300.0,
+           "words": [{"word": "Matthew.", "start": 306.30, "end": 306.62}, {"word": "That's", "start": 306.94,
+                                                                           "end": 307.1}]}
+    _merge(msg, prefix, 306.40, 290.0)
+    assert [w["word"] for w in msg["words"]] == ["lot", "to", "Matthew.", "That's"]
+    starts = [w["start"] for w in msg["words"]]
+    assert starts == sorted(starts) and msg["words"][2]["start"] == 306.40
+    assert msg["audio_window_start"] == 290.0
+
+
 class TestFluxHandoff:
     async def test_factory_builds_handoff_transport(self):
         t = SageMakerTransportFactory(config=_cfg())(f"wss://host/v2/listen?{QS}", {})

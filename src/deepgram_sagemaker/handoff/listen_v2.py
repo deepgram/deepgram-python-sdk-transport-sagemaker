@@ -495,6 +495,9 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
     if own and prefix and normalize(own[0].get("word")) == normalize(prefix[-1].get("word")) and (
             own[0]["start"] - prefix[-1]["start"] <= 1.0):
         own = own[1:]  # the new stream placed A's last word a little later: not a second word
+    if prefix and isinstance(prefix[-1].get("end"), (int, float)):
+        floor = prefix[-1]["end"]
+        own = [dict(w, start=min(floor, w["end"])) if w["start"] < floor else w for w in own]  # keep times in order
     words = [dict(w) for w in prefix] + own
     msg["words"] = words
     msg["transcript"] = " ".join(str(w.get("word", "")) for w in words)
