@@ -361,6 +361,8 @@ def test_vorbis_cut_is_sample_exact(fmt: str, tmp_path: Path) -> None:
         new = _pcm(p.header() + fw.push(data[cut.offset:]) + fw.flush())
         start = round(cut.shift * 16000)
         assert new[2000:10000] == old[start + 2000:start + 10000], (fmt, at, cut)
+        if fmt == "ogg":  # any packet can start the new stream, so one is on the grid
+            assert on_frame_grid(cut.shift) and abs(cut.time - at) < 0.3, cut
 
 
 

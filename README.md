@@ -220,7 +220,7 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   counted from the start of each stream; off that grid, a stream started
   mid-session transcribed about twice as many words differently in live
   tests. Raw audio and WAV can always be cut on the grid; MP3, AAC, FLAC and
-  Ogg have a grid point every 0.02-1.3 s at 16 and 48 kHz. Speex in Ogg and
+  Ogg have a grid point every 0.02-1.3 s at 16 and 48 kHz (Ogg Vorbis can start at any packet, so it always has one). Speex in Ogg and
   WebM/Matroska (cut at Clusters, about every 5 s) usually have none near
   the pre-roll start, and are then cut at the nearest boundary.
 

@@ -6,8 +6,10 @@ from a page boundary on. The pages it gets are renumbered so the sequence
 continues from the headers without a gap, and their granule positions are
 made relative to the cut, so the new stream looks like a file that starts
 there. Time comes from granule positions (48 kHz for Opus, less pre-skip).
-For Vorbis, the cut also accounts for the audio a decoder does not return
-for the first packet it gets (see :mod:`.vorbis`).
+For Vorbis, any packet can start the new stream (its first page is
+rewritten to begin with that packet), so a cut on the engine's 10 ms grid is
+always near, and time is counted from block sizes, including the audio a
+decoder does not return for the first packet it gets (see :mod:`.vorbis`).
 
 Chained or multiplexed Ogg (more than one logical stream) is not supported.
 """
@@ -92,9 +94,10 @@ class OggParser(AudioParser):
         self._codec: tuple[str, int, int, int] | None = None
         self._serial: int | None = None
         self._granule = 0  # granule position at the end of the last page
-        # Granule position the new stream's first returned sample has, at
-        # each page start that starts a packet.
-        self._page_granule: dict[int, int] = {}
+        # (page offset, granule at the cut) -> (packets of that page to drop,
+        # granule position the new stream's first returned sample has).
+        self._cut_points: dict[tuple[int, int], tuple[int, int]] = {}
+        self._samples: int | None = None  # Vorbis: samples a decoder has returned so far
         self._header_packets: list[bytes] = []
         self._partial = b""
         self._vorbis: VorbisBlocks | None = None
@@ -152,16 +155,22 @@ class OggParser(AudioParser):
                 self.ready = True
             return
         starts = self._packet_starts(page, lacing, flags)
-        if not flags & 0x01:  # the page starts a new packet: a cut point
-            base = self._granule
-            if self._vorbis is not None:
-                cur = self._vorbis.blocksize(page[starts[0]]) if starts else None
-                base += self._vorbis.skipped(self._last_block, cur)
-            self._page_granule[offset] = base
-            self._mark(offset, max(0.0, (base - preskip) / rate), base / rate)
         if self._vorbis is not None:
-            for i in starts:
-                self._last_block = self._vorbis.blocksize(page[i])
+            # Every packet that starts on the page is a cut point: the page
+            # is rewritten to begin with it (see _OggForwarder). Time is the
+            # count of samples a decoder returns up to and including it.
+            if self._samples is None:
+                self._samples = self._granule
+            for j, i in enumerate(starts):
+                cur = self._vorbis.blocksize(page[i])
+                self._samples += self._vorbis.skipped(self._last_block, cur)
+                self._last_block = cur
+                self._cut_points[(offset, self._samples)] = (j, self._samples)
+                self._mark(offset, self._samples / rate, self._samples / rate)
+        elif not flags & 0x01:  # the page starts a new packet: a cut point
+            base = self._granule
+            self._cut_points[(offset, base)] = (0, base)
+            self._mark(offset, max(0.0, (base - preskip) / rate), base / rate)
         if granule != _NO_GRANULE:
             self._granule = granule
             self.seconds = max(0.0, (granule - preskip) / rate)
@@ -190,14 +199,18 @@ class OggParser(AudioParser):
 
     def prune(self, offset: int) -> None:
         super().prune(offset)
-        for k in [k for k in self._page_granule if k < offset]:
-            del self._page_granule[k]
+        for k in [k for k in self._cut_points if k[0] < offset]:
+            del self._cut_points[k]
 
     def header(self) -> bytes:
         return bytes(self._header)
 
     def forwarder(self, cut: Cut) -> Forwarder:
-        return _OggForwarder(self._header_pages, self._page_granule.get(cut.offset, 0))
+        assert self._codec is not None
+        rate = self._codec[1]
+        key = (cut.offset, round(cut.shift * rate))
+        drop, base = self._cut_points.get(key, (0, round(cut.shift * rate)))
+        return _OggForwarder(self._header_pages, base, drop)
 
     def describe(self) -> str:
         if self._codec is None:
@@ -206,13 +219,42 @@ class OggParser(AudioParser):
         return f"Ogg {name} ({rate} Hz" + (f", pre-skip {preskip})" if preskip else ")")
 
 
+def _from_packet(page: bytes, index: int) -> bytes:
+    """The page from the ``index``-th packet that starts on it, as a page
+    that starts with a fresh packet."""
+    nseg = page[26]
+    lacing = page[27:27 + nseg]
+    starting = not page[5] & 0x01
+    count = -1
+    keep_from = None
+    pos = 27 + nseg
+    body_from = pos
+    for n, v in enumerate(lacing):
+        if starting and v:
+            count += 1
+            if count == index:
+                keep_from, body_from = n, pos
+                break
+        starting = v < 255
+        pos += v
+    if keep_from is None or (keep_from == 0 and not page[5] & 0x01):
+        return page
+    new_lacing = lacing[keep_from:]
+    head = bytearray(page[:27])
+    head[5] &= ~0x03 & 0xFF  # no continuation, not beginning of stream
+    head[26] = len(new_lacing)
+    return bytes(head) + bytes(new_lacing) + page[body_from:]
+
+
 class _OggForwarder(Forwarder):
     """Renumbers pages after the header pages and makes granule positions
     relative to the cut."""
 
-    def __init__(self, first_seq: int, base_granule: int) -> None:
+    def __init__(self, first_seq: int, base_granule: int, drop_packets: int = 0) -> None:
         self.seq = first_seq
         self.base = base_granule
+        self.drop = drop_packets  # packets to drop from the first page
+        self.first = True
         self.pending = bytearray()
 
     def push(self, data: bytes) -> bytes:
@@ -224,6 +266,9 @@ class _OggForwarder(Forwarder):
                 break
             page = bytes(self.pending[:length])
             del self.pending[:length]
+            if self.first:
+                self.first = False
+                page = _from_packet(page, self.drop)
             (granule,) = struct.unpack_from("<Q", page, 6)
             new_granule = None if granule == _NO_GRANULE else max(0, granule - self.base)
             out += rewrite_page(page, self.seq, new_granule)
