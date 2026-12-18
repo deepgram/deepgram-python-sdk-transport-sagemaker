@@ -438,6 +438,21 @@ class TestAgreement:
         agreed = float(line.split("agreement ")[1].split("s/")[0])
         assert agreed >= 15.0
 
+    def test_word_on_the_edge_is_not_a_mismatch(self):
+        """A word whose midpoint is just inside ``end`` on one stream and just
+        outside on the other (live Flux: 45.62 vs 45.64) is still a match."""
+        from deepgram_sagemaker.handoff.words import AgreementTracker, Word
+
+        a = [Word("this", 45.44, 45.60), Word("is", 45.60, 45.68)]
+        b = [Word("this", 45.42, 45.58), Word("is", 45.58, 45.66)]
+        for old, new in ((a, b), (b, a)):
+            t = AgreementTracker(40.0)
+            assert t.update(old, new, 45.62) == pytest.approx(5.62)
+            assert t.mismatches == 0
+        t = AgreementTracker(40.0)
+        t.update(a[:1], b, 45.62)  # "is" really missing from the old stream
+        assert t.mismatches == 1
+
     async def test_inconsistent_speakers_prevent_agreement(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
         s = Session(85, make_script(85, seed=14), qs=QS + "&diarize=true",

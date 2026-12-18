@@ -205,14 +205,17 @@ class AgreementTracker:
             return self.seconds
         tol = self.tolerance
         lo = max(self.agree_from, end - AGREEMENT_WINDOW)
-        aw = [w for w in a if lo <= w.mid <= end]
+        # Both sides take words up to ``tol`` past the edges for matching: a
+        # word on the edge can fall inside on one stream and outside on the
+        # other. Only words inside [lo, end] count as unmatched.
+        aw = [w for w in a if lo - tol <= w.mid <= end + tol]
         bw = [w for w in b if lo - tol <= w.mid <= end + tol]
         pairs = align(aw, bw)
         bad = self.agree_from
         matched_a = {i for i, _ in pairs}
         matched_b = {j for _, j in pairs}
         for i, w in enumerate(aw):
-            if i not in matched_a:
+            if i not in matched_a and lo <= w.mid <= end:
                 bad = max(bad, w.end)
         for j, w in enumerate(bw):
             if j not in matched_b and lo <= w.mid <= end:
@@ -221,7 +224,7 @@ class AgreementTracker:
             mapping = vote_speakers(aw, bw, pairs)
             for i, j in pairs:
                 sa, sb = aw[i].speaker, bw[j].speaker
-                if sa is not None and sb is not None and mapping.get(sb) != sa:
+                if sa is not None and sb is not None and mapping.get(sb) != sa and lo <= aw[i].mid <= end:
                     bad = max(bad, aw[i].end)
         if bad > self.agree_from:
             self.mismatches += 1
