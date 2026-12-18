@@ -59,19 +59,24 @@ DEFAULT_MAX_REPLAY_BUFFER_BYTES = 8 * 1024 * 1024
 # a long-running speech-to-text session over to a fresh stream before that.
 SAGEMAKER_MAX_STREAM_LIFETIME = 1800.0
 
-# Wall-clock age at which a stream must have been handed off. The gap to the
-# SageMaker limit is the safety margin for slow connects and draining.
+# Wall-clock age by which a stream must have been handed off. The gap to the
+# SageMaker limit is the safety margin.
 DEFAULT_MAX_STREAM_DURATION = 1500.0
 
-# How long before ``max_stream_duration`` the next stream is opened. The
-# handoff looks for a clean anchor inside this window. ``None`` selects
-# ``min(60, max_stream_duration / 2)``.
-DEFAULT_HANDOFF_WINDOW: float | None = None
+# Seconds of audio over which the next stream's finalized words (and, with
+# diarization, speaker labels) must match the current stream's without a
+# break before the handoff may cut over. Any mismatch restarts the count.
+DEFAULT_HANDOFF_AGREEMENT = 30.0
 
-# Minimum audio, in seconds, that both streams must have transcribed before
-# an anchor may be chosen. The overlap is what the transcripts and the
-# speaker labels of the two streams are aligned on.
-DEFAULT_HANDOFF_OVERLAP = 10.0
+# Max time both streams run in parallel. If they have not agreed for
+# ``handoff_agreement`` seconds by then, the handoff cuts over anyway at the
+# best boundary it can find.
+DEFAULT_HANDOFF_MAX_OVERLAP = 120.0
+
+# Time allowed to open the next stream (connect, retries) before the overlap.
+# The next stream opens at ``max_stream_duration - handoff_max_overlap -
+# HANDOFF_PREWARM`` so that a forced cut lands by ``max_stream_duration``.
+HANDOFF_PREWARM = 15.0
 
 # Recent audio, in seconds, replayed to the next stream when it opens, so it
 # has context before the anchor. Kept in an in-memory ring buffer.
@@ -110,8 +115,8 @@ class SageMakerConfig:
     max_replay_buffer_bytes: int = DEFAULT_MAX_REPLAY_BUFFER_BYTES
     stream_handoff: bool = True
     max_stream_duration: float = DEFAULT_MAX_STREAM_DURATION
-    handoff_window: float | None = DEFAULT_HANDOFF_WINDOW
-    handoff_overlap: float = DEFAULT_HANDOFF_OVERLAP
+    handoff_agreement: float = DEFAULT_HANDOFF_AGREEMENT
+    handoff_max_overlap: float = DEFAULT_HANDOFF_MAX_OVERLAP
     handoff_preroll: float = DEFAULT_HANDOFF_PREROLL
     handoff_drain_timeout: float = DEFAULT_HANDOFF_DRAIN_TIMEOUT
 
@@ -139,11 +144,9 @@ class SageMakerConfig:
         self._validate_handoff()
 
     @property
-    def effective_handoff_window(self) -> float:
-        """The handoff window in seconds, with the ``None`` default resolved."""
-        if self.handoff_window is not None:
-            return self.handoff_window
-        return min(60.0, self.max_stream_duration / 2)
+    def handoff_open_at(self) -> float:
+        """Stream age, in seconds, at which the next stream is opened."""
+        return self.max_stream_duration - self.handoff_max_overlap - HANDOFF_PREWARM
 
     def _validate_handoff(self) -> None:
         _require_positive("max_stream_duration", self.max_stream_duration)
@@ -152,18 +155,18 @@ class SageMakerConfig:
                 f"max_stream_duration ({self.max_stream_duration}s) must be below the SageMaker "
                 f"stream lifetime limit ({SAGEMAKER_MAX_STREAM_LIFETIME:.0f}s)"
             )
-        if self.handoff_window is not None:
-            _require_positive("handoff_window", self.handoff_window)
-        window = self.effective_handoff_window
-        if window >= self.max_stream_duration:
+        _require_positive("handoff_max_overlap", self.handoff_max_overlap)
+        if self.handoff_agreement < 0:
+            raise ValueError("handoff_agreement must be non-negative")
+        if self.handoff_agreement > self.handoff_max_overlap:
             raise ValueError(
-                f"handoff_window ({window}s) must be shorter than max_stream_duration ({self.max_stream_duration}s)"
+                f"handoff_agreement ({self.handoff_agreement}s) must not exceed "
+                f"handoff_max_overlap ({self.handoff_max_overlap}s)"
             )
-        if self.handoff_overlap < 0:
-            raise ValueError("handoff_overlap must be non-negative")
-        if self.handoff_overlap >= window:
+        if self.handoff_open_at <= 0:
             raise ValueError(
-                f"handoff_overlap ({self.handoff_overlap}s) must be shorter than handoff_window ({window}s)"
+                f"handoff_max_overlap ({self.handoff_max_overlap}s) plus {HANDOFF_PREWARM:.0f}s to open the next "
+                f"stream must be shorter than max_stream_duration ({self.max_stream_duration}s)"
             )
         if self.handoff_preroll < 0:
             raise ValueError("handoff_preroll must be non-negative")

@@ -25,13 +25,17 @@ def _turns(s: Session) -> list[dict[str, Any]]:
 
 def assert_turns_continuous(s: Session) -> None:
     msgs = s.messages()
-    # Exactly one Connected, sequence ids strictly increasing.
-    assert [m["type"] for m in msgs].count("Connected") == 1
+    # What the application sees looks like one stream: one Connected, first;
+    # one request id; contiguous sequence ids; turn indexes without gaps.
+    types = [m["type"] for m in msgs]
+    assert types.count("Connected") == 1 and types[0] == "Connected"
+    assert {m["request_id"] for m in msgs if "request_id" in m} == {"req-0"}
     seqs = [m["sequence_id"] for m in msgs if "sequence_id" in m]
-    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    assert seqs == list(range(len(seqs)))
     turns = _turns(s)
     idx = [m["turn_index"] for m in turns]
     assert idx == sorted(idx)
+    assert sorted(set(idx)) == list(range(len(set(idx))))
     ends = [m for m in turns if m["event"] == "EndOfTurn"]
     assert [m["turn_index"] for m in ends] == list(range(len(ends)))
     # Every scripted word appears once, in order, at its scripted time.
@@ -65,7 +69,9 @@ class TestFluxHandoff:
         await s.run()
         assert s.ht.handoff_count == 1
         assert_turns_continuous(s)
-        assert any("end of turn" in r.getMessage() for r in caplog.records if "handoff #1" in r.getMessage())
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: agreed") and "end of turn" in line
+        assert float(line.split("agreement ")[1].split("s/")[0]) >= 15.0
 
     async def test_multiple_handoffs_with_jitter(self):
         s = _session(200, seed=8, options=lambda i: EngineOptions(jitter=0.02 * (i % 3)))
@@ -90,3 +96,46 @@ class TestFluxHandoff:
         words = [w["word"] for m in turns if m["event"] == "EndOfTurn" for w in m["words"]]
         assert len(words) == len(set((w, i) for i, w in enumerate(words)))
         assert words[-1] == s.script[-1].text
+
+    async def test_forced_cut_inside_one_long_turn_continues_the_turn(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+
+        class LongTurns(FakeV2Engine):
+            turn_gap = 5.0  # one turn for the whole session
+
+        s = Session(100, make_script(100, seed=2), qs=QS, engine_cls=LongTurns, path="v2/listen")
+        await s.run()
+        assert s.ht.handoff_count >= 1
+        assert any("forced inside a turn" in r.getMessage() for r in caplog.records)
+        turns = _turns(s)
+        assert {m["turn_index"] for m in turns} == {0}
+        ends = [m for m in turns if m["event"] == "EndOfTurn"]
+        assert len(ends) == 1
+        assert [m["event"] for m in turns].count("StartOfTurn") == 1
+
+    async def test_disagreeing_stream_is_cut_by_force_at_max_overlap(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        s = _session(85, seed=4, options=lambda i: EngineOptions(garble=i == 1))
+        await s.run()
+        assert s.ht.handoff_count == 1
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        # Opened at 35 s; forced 40 s later, never earlier.
+        assert line.startswith("handoff #1: forced after 4")
+        turns = _turns(s)
+        idx = [m["turn_index"] for m in turns]
+        assert sorted(set(idx)) == list(range(len(set(idx))))
+        seqs = [m["sequence_id"] for m in s.messages() if "sequence_id" in m]
+        assert seqs == list(range(len(seqs)))
+        assert {m["request_id"] for m in s.messages() if "request_id" in m} == {"req-0"}
+
+    async def test_mismatch_restarts_the_agreement_clock(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        script = make_script(85, seed=6)
+        s = Session(85, script, qs=QS, engine_cls=FakeV2Engine, path="v2/listen",
+                    options=lambda i: EngineOptions(garble_between=(36.0, 44.0) if i == 1 else None))
+        await s.run()
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: agreed")
+        anchor = float(line.split("anchor=")[1].split("s ")[0])
+        last_bad = max(w.end for w in script if 36.0 <= w.start < 44.0)
+        assert anchor >= last_bad + 15.0

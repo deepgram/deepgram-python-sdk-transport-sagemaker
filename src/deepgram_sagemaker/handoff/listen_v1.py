@@ -3,23 +3,28 @@
 During the overlap the old stream (A) stays primary and the new stream (B)
 is transcribed silently:
 
-* Each final result from A is an anchor *candidate* at its end time ``T``,
-  once B has transcribed at least ``handoff_overlap`` seconds before ``T``.
-  While a candidate is checked, A's later messages are held back (finals,
-  utterance and speech events) or dropped (interim results).
-* The check waits until B's final results reach ``T``. A's recent words and
-  B's words are aligned by text and time (:func:`.words.align`). The
-  candidate is accepted when A's last words before ``T`` are found in B and,
-  in strict mode, B has a pause after the matched word (a natural boundary).
+* A's and B's finalized words are aligned by text and time
+  (:class:`.words.AgreementTracker`). With ``diarize=true`` the speaker
+  labels must agree too, under the majority label mapping. Any disagreement
+  restarts the count.
+* Once they have agreed for ``handoff_agreement`` seconds of audio, each final
+  result from A is an anchor *candidate* at its end time ``T``. While a
+  candidate is checked, A's later messages are held back (finals, utterance
+  and speech events) or dropped (interim results).
+* The check waits until B's final results reach ``T`` and the agreement still
+  holds there. The candidate is accepted when A's last words before ``T`` are
+  found in B and B's next word does not overlap A's last word (B segmented
+  the boundary the same way).
 * On acceptance, B's speaker labels are mapped onto the labels the
   application has seen (aligned word pairs vote), A's held messages are
   dropped, and B's buffered results after the matched word are emitted.
   From then on B is primary: its timestamps are shifted by its audio offset,
   its speaker labels are mapped, and A is drained and closed.
 
-Strict mode relaxes near the deadline (the last word only needs to match),
-and at the deadline any boundary is accepted (forced cut, deduplicated by
-time and text). If A ends while B is open, B takes over at once.
+If the streams have not agreed after ``handoff_max_overlap`` seconds (or A
+reaches ``max_stream_duration``), the cut is forced at the next boundary,
+deduplicated by time and text. If A ends while B is open, B takes over at
+once.
 """
 
 from __future__ import annotations
@@ -28,14 +33,27 @@ from typing import Any
 
 from ..transport import logger
 from .strategy import CutoverInfo, HandoffHost, HandoffStrategy, Mode, Role, StreamInfo, dumps, parse, r6
-from .words import SpeakerMap, SpeakerRegistry, Word, align, normalize, vote_speakers
+from .words import (
+    MATCH_TOLERANCE,
+    AgreementTracker,
+    SpeakerMap,
+    SpeakerRegistry,
+    Word,
+    align,
+    normalize,
+    vote_speakers,
+)
 
 # How long A's messages may be held while B catches up (seconds, wall clock).
 PENDING_TIMEOUT = 4.0
-# Pause B must have after the matched word for a strict anchor (seconds).
-MIN_GAP = 0.25
+# B's word after the matched boundary word may start at most this much before
+# A's boundary word ends (seconds); more means B segmented the boundary
+# differently.
+BOUNDARY_OVERLAP = 0.05
 # Emitted words kept for alignment (seconds of audio).
 HISTORY_SECONDS = 180.0
+# Anchor checks align at most this much audio before the anchor.
+ANCHOR_WINDOW = 60.0
 # Words in the first moments of B's audio are ignored for alignment: B may
 # start in the middle of a word.
 EDGE_SECONDS = 0.3
@@ -74,6 +92,7 @@ class ListenV1Strategy(HandoffStrategy):
         self.held: list[dict[str, Any]] = []
         self.pending: float | None = None
         self.pending_since = 0.0
+        self.tracker: AgreementTracker | None = None
 
     # ------------------------------------------------------------------
     # Stream lifecycle
@@ -89,6 +108,7 @@ class ListenV1Strategy(HandoffStrategy):
         self._reset_handoff()
         self.old, self.new = old, new
         self.mode = Mode.STRICT
+        self.tracker = AgreementTracker(new.offset + EDGE_SECONDS)
 
     def abort(self, new: StreamInfo) -> None:
         old, held = self.old, self.held
@@ -135,6 +155,7 @@ class ListenV1Strategy(HandoffStrategy):
                 return
             self._emit_primary(stream, msg, text)
             if self.new is not None and msg_type == "Results" and msg.get("is_final"):
+                self._update_agreement()
                 self._consider()
                 self._evaluate()
         elif stream.role is Role.CANDIDATE:
@@ -151,6 +172,7 @@ class ListenV1Strategy(HandoffStrategy):
             self.b_msgs.append(msg)
             self.b_words.extend(_words(msg))
             self.b_coverage = max(self.b_coverage, _end(msg))
+            self._update_agreement()
         elif msg_type in ("UtteranceEnd", "SpeechStarted"):
             _shift(msg, stream.offset)
             self.b_msgs.append(msg)
@@ -169,8 +191,23 @@ class ListenV1Strategy(HandoffStrategy):
             text = None
         self._finish_emit(stream, msg, text)
 
+    def _first_request_id(self, stream: StreamInfo, msg: dict[str, Any]) -> None:
+        """Results and replies carry the first stream's request id, as in a
+        single-stream session."""
+        first = self.request_ids.get(0)
+        if stream.index == 0 or first is None:
+            return
+        meta = msg.get("metadata")
+        if isinstance(meta, dict) and "request_id" in meta:
+            meta["request_id"] = first
+        if "request_id" in msg and msg.get("type") != "Metadata":
+            msg["request_id"] = first
+
     def _finish_emit(self, stream: StreamInfo, msg: dict[str, Any], text: str | None) -> None:
         msg_type = msg.get("type")
+        if stream.index > 0:
+            self._first_request_id(stream, msg)
+            text = None
         if msg_type == "Results":
             spk = self._speakers(stream)
             changed = False
@@ -239,12 +276,21 @@ class ListenV1Strategy(HandoffStrategy):
     # ------------------------------------------------------------------
     # Anchor search
 
+    def _agreed(self) -> bool:
+        return self.tracker is not None and self.tracker.seconds >= self.host.agreement
+
+    def _update_agreement(self, end: float | None = None) -> None:
+        if self.tracker is None:
+            return
+        if end is None:
+            end = min(self.committed_end, self.b_coverage) - MATCH_TOLERANCE
+        self.tracker.update(self.recent, self.b_words, end, speakers=self.diarize)
+
     def _consider(self) -> None:
         if self.new is None or self.pending is not None:
             return
-        anchor = self.committed_end
-        if self.mode is Mode.FORCED or anchor >= self.new.offset + self.host.overlap:
-            self.pending = anchor
+        if self.mode is Mode.FORCED or self._agreed():
+            self.pending = self.committed_end
             self.pending_since = self.host.now()
 
     def _evaluate(self) -> None:
@@ -273,20 +319,21 @@ class ListenV1Strategy(HandoffStrategy):
     def _check(self, anchor: float) -> tuple[str, dict[str, Any] | None]:
         if self.b_coverage < anchor:
             return _WAIT, None
+        if self.mode is Mode.STRICT:
+            self._update_agreement(anchor - MATCH_TOLERANCE)
+            if not self._agreed():
+                return _REJECT, None
         plan = self._plan(anchor, self.mode)
         if plan is None:
             return _REJECT, None
-        if plan.get("wait"):
-            return _WAIT, None
         return _CONFIRM, plan
 
     def _plan(self, anchor: float, mode: Mode) -> dict[str, Any] | None:
-        """Decide where B continues A. ``None`` rejects the anchor; a plan with
-        ``wait`` asks for more of B's results first."""
+        """Decide where B continues A. ``None`` rejects the anchor."""
         assert self.new is not None
-        s = self.new.offset
-        a_win = [w for w in self.recent if s + EDGE_SECONDS <= w.mid <= anchor]
-        b_win = [w for w in self.b_words if w.mid >= s + EDGE_SECONDS]
+        lo = max(self.new.offset + EDGE_SECONDS, anchor - ANCHOR_WINDOW)
+        a_win = [w for w in self.recent if lo <= w.mid <= anchor]
+        b_win = [w for w in self.b_words if w.mid >= lo]
         pairs = align(a_win, b_win)
         plan: dict[str, Any] = {"anchor": anchor, "pairs": pairs, "a_win": a_win, "b_win": b_win}
         if not a_win:
@@ -304,20 +351,15 @@ class ListenV1Strategy(HandoffStrategy):
                 tail = range(max(0, n - 3), n)
                 if sum(1 for i in tail if i in matched) < min(2, n) or len(pairs) < 0.5 * n:
                     return None
-                if j + 1 < len(b_win):
-                    gap = b_win[j + 1].start - b_win[j].end
-                else:
-                    gap = self.b_coverage - b_win[j].end
-                    if gap < MIN_GAP:
-                        plan["wait"] = True
-                        return plan
-                if gap < MIN_GAP:
+                # B's final results never split a word, so when B has no word
+                # after j yet, its next word starts after j ends.
+                if j + 1 < len(b_win) and b_win[j + 1].start < a_win[-1].end - BOUNDARY_OVERLAP:
                     return None
             plan["cut_mid"] = b_win[j].mid
             return plan
         if mode is Mode.STRICT:
             return None
-        # Boundary words not matched: cut by time after A's last word, and
+        # Forced: boundary words not matched: cut by time after A's last word, and
         # drop a leading repeat of that word.
         a_last = a_win[-1]
         cut = self.last_word_end
@@ -357,11 +399,14 @@ class ListenV1Strategy(HandoffStrategy):
             elif msg_type == "SpeechStarted":
                 if msg.get("timestamp", 0.0) >= anchor:
                     out.append(msg)
+        agreement = self.tracker.seconds if self.tracker is not None else 0.0
         self._reset_handoff()
         self.handoffs += 1
         info = CutoverInfo(
             anchor=r6(anchor),
             reason=reason + (" (time cut)" if plan.get("time_cut") else ""),
+            agreed=self.mode is Mode.STRICT and reason.startswith("anchor"),
+            agreement=round(agreement, 1),
             matched_words=len(pairs),
             compared_words=len(a_win),
             speaker_map=spk.mapping if self.diarize else None,

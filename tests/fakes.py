@@ -65,6 +65,8 @@ class EngineOptions:
     final_every: float = 2.0  # seconds of local audio between final results
     interim_every: float = 0.5
     garble: bool = False  # emit different text than the script
+    garble_between: tuple[float, float] | None = None  # garble words starting in this session-time range
+    speaker_noise: bool = False  # label speakers inconsistently
     end_at: float | None = None  # return end-of-stream after this much local audio
     fail_at: float | None = None  # raise after this much local audio
     connect_error: Exception | None = None
@@ -181,10 +183,15 @@ class FakeV1Engine:
         return out
 
     def _word(self, w: SW, s: float, e: float) -> dict[str, Any]:
-        text = (w.text + "x") if self.opts.garble else w.text
+        gb = self.opts.garble_between
+        garbled = self.opts.garble or (gb is not None and gb[0] <= w.start < gb[1])
+        text = (w.text + "x") if garbled else w.text
         d = {"word": text, "start": round(s, 6), "end": round(e, 6), "confidence": 0.9, "punctuated_word": text}
         if "diarize=true" in self.qs:
-            d["speaker"] = self.opts.speaker_perm.get(w.speaker, w.speaker)
+            spk = self.opts.speaker_perm.get(w.speaker, w.speaker)
+            if self.opts.speaker_noise:
+                spk = int(w.start * 10) % 3
+            d["speaker"] = spk
         return d
 
     def _results(self, start: float, end: float, words: list[dict[str, Any]], is_final: bool,
@@ -259,7 +266,8 @@ class FakeV2Engine(FakeV1Engine):
         self.turns = turns
 
     def _turn_msg(self, event: str, words: list[tuple[SW, float, float]], pos: float) -> None:
-        ws = [{"word": w.text, "confidence": 0.9, "start": round(s, 6), "end": round(e, 6)} for w, s, e in words]
+        ws = [{"word": self._word(w, s, e)["word"], "confidence": 0.9, "start": round(s, 6), "end": round(e, 6)}
+              for w, s, e in words]
         self._put({
             "type": "TurnInfo", "request_id": self.request_id, "event": event, "turn_index": self.turn,
             "audio_window_start": round(words[0][1] if words else pos, 6), "audio_window_end": round(pos, 6),

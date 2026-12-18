@@ -147,3 +147,61 @@ class SpeakerRegistry:
         g = max(self._seen) + 1 if self._seen else 0
         self._seen.add(g)
         return g
+
+
+# Agreement is measured on at most this much recent audio, to bound the cost.
+AGREEMENT_WINDOW = 60.0
+
+
+class AgreementTracker:
+    """Measures how long the two streams have agreed without a break.
+
+    Each update aligns the old stream's words (``a``, session speaker ids)
+    with the new stream's words (``b``, its own speaker ids) up to ``end``,
+    a point both streams have finalized. A disagreement is a word one stream
+    has and the other does not, or, with ``speakers``, an aligned pair whose
+    new-stream label does not map to the old stream's label under the
+    majority mapping. The agreement starts after the latest disagreement.
+    """
+
+    def __init__(self, start: float, tolerance: float = MATCH_TOLERANCE) -> None:
+        self.start = start
+        self.agree_from = start
+        self.end = start
+        self.best = 0.0
+        self.tolerance = tolerance
+        self.mismatches = 0
+
+    @property
+    def seconds(self) -> float:
+        return max(0.0, self.end - self.agree_from)
+
+    def update(self, a: list[Word], b: list[Word], end: float, speakers: bool = False) -> float:
+        if end <= self.end:
+            return self.seconds
+        tol = self.tolerance
+        lo = max(self.agree_from, end - AGREEMENT_WINDOW)
+        aw = [w for w in a if lo <= w.mid <= end]
+        bw = [w for w in b if lo - tol <= w.mid <= end + tol]
+        pairs = align(aw, bw)
+        bad = self.agree_from
+        matched_a = {i for i, _ in pairs}
+        matched_b = {j for _, j in pairs}
+        for i, w in enumerate(aw):
+            if i not in matched_a:
+                bad = max(bad, w.end)
+        for j, w in enumerate(bw):
+            if j not in matched_b and lo <= w.mid <= end:
+                bad = max(bad, w.end)
+        if speakers:
+            mapping = vote_speakers(aw, bw, pairs)
+            for i, j in pairs:
+                sa, sb = aw[i].speaker, bw[j].speaker
+                if sa is not None and sb is not None and mapping.get(sb) != sa:
+                    bad = max(bad, aw[i].end)
+        if bad > self.agree_from:
+            self.mismatches += 1
+        self.agree_from = min(max(self.agree_from, bad), end)
+        self.end = end
+        self.best = max(self.best, self.seconds)
+        return self.seconds

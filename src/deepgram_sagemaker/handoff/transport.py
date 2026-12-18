@@ -42,8 +42,6 @@ from .strategy import CutoverInfo, HandoffStrategy, Mode, Role, StreamInfo, stra
 CANDIDATE_RETRY_DELAY = 5.0
 # Size of the pieces the pre-roll audio is sent in.
 PREROLL_CHUNK_BYTES = 8192
-# Share of the handoff window, at its end, in which the anchor rules relax.
-RELAXED_SHARE = 1 / 3
 
 InnerFactory = Callable[[str], Any]
 
@@ -63,6 +61,7 @@ class _Stream:
         self.reader: asyncio.Task[None] | None = None
         self.ended = False
         self.closed = False
+        self.primed_at = 0.0
 
     def enqueue(self, data: Any, want_result: bool = False) -> asyncio.Future[None] | None:
         fut: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if want_result else None
@@ -142,8 +141,8 @@ class HandoffTransport(SageMakerTransport):
         return self._clock()
 
     @property
-    def overlap(self) -> float:
-        return self._config.handoff_overlap
+    def agreement(self) -> float:
+        return self._config.handoff_agreement
 
     def send_control(self, stream: StreamInfo, message: str) -> None:
         for s in self._streams:
@@ -160,9 +159,14 @@ class HandoffTransport(SageMakerTransport):
         self._primary, self._candidate = new, None
         self.handoff_count += 1
         logger.info(
-            "handoff #%d: stream %d (age %.1fs) -> stream %d (age %.1fs, audio offset %.3fs); "
-            "anchor=%.3fs reason=%s matched=%d/%d words dropped_old=%d dropped_new=%d speaker_map=%s",
+            "handoff #%d: %s after %.1fs of overlap, agreement %.1fs/%.1fs; stream %d (age %.1fs) -> "
+            "stream %d (age %.1fs, audio offset %.3fs); anchor=%.3fs reason=%s matched=%d/%d words "
+            "dropped_old=%d dropped_new=%d speaker_map=%s",
             self.handoff_count,
+            "agreed" if info.agreed else "forced",
+            now - new.primed_at,
+            info.agreement,
+            self._config.handoff_agreement,
             old.info.index,
             now - old.started,
             new.info.index,
@@ -262,10 +266,11 @@ class HandoffTransport(SageMakerTransport):
 
     def _mode(self, age: float) -> Mode:
         cfg = self._config
+        cand = self._candidate
         if age >= cfg.max_stream_duration:
             return Mode.FORCED
-        if age >= cfg.max_stream_duration - cfg.effective_handoff_window * RELAXED_SHARE:
-            return Mode.RELAXED
+        if cand is not None and self.now() - cand.primed_at >= cfg.handoff_max_overlap:
+            return Mode.FORCED
         return Mode.STRICT
 
     def _tick(self) -> None:
@@ -274,7 +279,7 @@ class HandoffTransport(SageMakerTransport):
         now = self.now()
         age = now - self._primary.started
         cfg = self._config
-        open_at = cfg.max_stream_duration - cfg.effective_handoff_window
+        open_at = cfg.handoff_open_at
         if (
             self._candidate is None
             and not self._connecting
@@ -332,6 +337,7 @@ class HandoffTransport(SageMakerTransport):
             s.enqueue(preroll[i:i + PREROLL_CHUNK_BYTES])
         self._streams.append(s)
         self._candidate = s
+        s.primed_at = self.now()
         s.writer = self._spawn(self._write_loop(s))
         s.reader = self._spawn(self._read_loop(s))
         logger.info(

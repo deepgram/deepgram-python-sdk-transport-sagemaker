@@ -21,7 +21,9 @@ QS = "model=nova-3&encoding=linear16&sample_rate=16000&interim_results=true"
 
 
 def _cfg(**kw: Any) -> SageMakerConfig:
-    base: dict[str, Any] = dict(endpoint_name="ep", region="us-east-2", max_stream_duration=60.0)
+    # The next stream opens at age 90 - 40 - 15 = 35 s; agreement needs 15 s.
+    base: dict[str, Any] = dict(endpoint_name="ep", region="us-east-2", max_stream_duration=90.0,
+                                handoff_agreement=15.0, handoff_max_overlap=40.0)
     base.update(kw)
     return SageMakerConfig(**base)
 
@@ -111,6 +113,36 @@ def assert_continuous(s: Session, perm0: dict[int, int] | None = None, check_spe
     finals = s.finals()
     for a, b in zip(finals, finals[1:]):
         assert b["start"] >= a["start"] + a["duration"] - 1e-6
+    assert_single_stream_shape(s)
+
+
+def assert_single_stream_shape(s: Session) -> None:
+    """What an application sees must look like one stream."""
+    msgs = s.messages()
+    types = [m["type"] for m in msgs]
+    assert set(types) <= {"Results", "Metadata", "ConfigureSuccess", "UtteranceEnd", "SpeechStarted"}
+    if "Metadata" in types:
+        assert types.count("Metadata") == 1 and types[-1] == "Metadata"
+        assert msgs[-1]["request_id"] == "req-0"
+    for m in msgs:
+        if m["type"] == "Results":
+            assert m["metadata"]["request_id"] == "req-0"
+        elif "request_id" in m:
+            assert m["request_id"] == "req-0"
+    final_end = 0.0
+    last_word_end = 0.0
+    for m in msgs:
+        if m["type"] != "Results":
+            continue
+        words = m["channel"]["alternatives"][0]["words"]
+        # Interim and final results never reach back before what is final.
+        assert m["start"] >= final_end - 1e-6
+        for w in words:
+            assert (w["start"] + w["end"]) / 2 >= last_word_end - 1e-6
+        if m["is_final"]:
+            final_end = m["start"] + m["duration"]
+            if words:
+                last_word_end = words[-1]["end"]
 
 
 class TestNoHandoff:
@@ -159,8 +191,8 @@ class TestNoHandoff:
 class TestSingleHandoff:
     async def test_transcript_is_continuous(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
-        script = make_script(58)
-        s = Session(58, script)
+        script = make_script(70)
+        s = Session(70, script)
         await s.run()
         assert s.ht.handoff_count == 1
         assert_continuous(s)
@@ -170,39 +202,36 @@ class TestSingleHandoff:
         assert s.engines[0].closed
 
     async def test_new_stream_gets_preroll_and_offset(self):
-        script = make_script(58)
-        s = Session(58, script, cfg=_cfg(handoff_preroll=4.0))
+        script = make_script(70)
+        s = Session(70, script, cfg=_cfg(handoff_preroll=4.0))
         await s.run()
         b = s.engines[1]
         assert b.offset is not None
-        # Opened at age 30 s (window = 30 s): about 30 s of audio sent, minus 4 s pre-roll.
-        assert b.offset == pytest.approx(26.0, abs=0.25)
+        # Opened at age 35 s: about 35 s of audio sent, minus 4 s pre-roll.
+        assert b.offset == pytest.approx(31.0, abs=0.25)
 
     async def test_session_metadata_is_aggregated(self):
-        s = Session(58, make_script(58))
+        s = Session(70, make_script(70))
         await s.run()
         meta = [m for m in s.messages() if m.get("type") == "Metadata"]
         assert len(meta) == 1
-        assert meta[0]["duration"] == pytest.approx(58.0, abs=0.01)
+        assert meta[0]["duration"] == pytest.approx(70.0, abs=0.01)
         assert meta[0]["request_id"] == "req-0"
         assert meta[0]["handoff"] == {"count": 1, "request_ids": ["req-0", "req-1"]}
 
     async def test_timing_jitter_between_streams_does_not_duplicate(self):
-        script = make_script(58, seed=3)
-        s = Session(58, script, options=lambda i: EngineOptions(jitter=0.04 * i, final_every=1.7 + 0.4 * i))
+        script = make_script(70, seed=3)
+        s = Session(70, script, options=lambda i: EngineOptions(jitter=0.04 * i, final_every=1.7 + 0.4 * i))
         await s.run()
         assert s.ht.handoff_count == 1
         assert_continuous(s)
 
     async def test_interims_never_move_backwards_after_cutover(self):
-        s = Session(58, make_script(58))
+        s = Session(70, make_script(70))
         await s.run()
-        msgs = [m for m in s.messages() if m.get("type") == "Results"]
-        cut = next(i for i, m in enumerate(msgs) if m["metadata"]["request_id"] == "req-1")
-        last_final_end = max(m["start"] + m["duration"] for m in msgs[:cut] if m["is_final"])
-        for m in msgs[cut:]:
-            for w in m["channel"]["alternatives"][0]["words"]:
-                assert (w["start"] + w["end"]) / 2 >= last_final_end - 0.5
+        assert s.ht.handoff_count == 1
+        # Checks every Results message (interim and final) against the last final.
+        assert_single_stream_shape(s)
 
 
 class TestMultipleHandoffs:
@@ -234,10 +263,10 @@ class TestDiarization:
     async def test_new_speaker_after_handoff_gets_fresh_id(self):
         # Speaker 2 only appears after the first handoff; the new stream calls
         # it 0, which is already taken by a known speaker.
-        script = make_script(58, seed=4, speakers=2, new_speaker_at=40.0)
+        script = make_script(70, seed=4, speakers=2, new_speaker_at=40.0)
         assert any(w.speaker == 2 for w in script)
         perms = [{}, {0: 1, 1: 2, 2: 0}]
-        s = Session(58, script, qs=QS + "&diarize=true", options=lambda i: EngineOptions(speaker_perm=perms[i]))
+        s = Session(70, script, qs=QS + "&diarize=true", options=lambda i: EngineOptions(speaker_perm=perms[i]))
         await s.run()
         assert s.ht.handoff_count == 1
         words = s.words()
@@ -249,8 +278,8 @@ class TestDiarization:
 class TestFallbacks:
     async def test_unmatched_text_falls_back_to_time_cut(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
-        script = make_script(58, seed=2)
-        s = Session(58, script, options=lambda i: EngineOptions(garble=i == 1))
+        script = make_script(85, seed=2)
+        s = Session(85, script, options=lambda i: EngineOptions(garble=i == 1))
         await s.run()
         assert s.ht.handoff_count == 1
         line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
@@ -262,8 +291,8 @@ class TestFallbacks:
             assert b["start"] >= a["end"] - 1e-6
 
     async def test_primary_failure_cuts_over_immediately(self):
-        script = make_script(58, seed=6)
-        s = Session(58, script, options=lambda i: EngineOptions(fail_at=40.0 if i == 0 else None))
+        script = make_script(70, seed=6)
+        s = Session(70, script, options=lambda i: EngineOptions(fail_at=40.0 if i == 0 else None))
         await s.run()
         assert s.ht.handoff_count == 1
         words = s.words()
@@ -296,7 +325,7 @@ class TestFallbacks:
 
     async def test_candidate_connect_failure_is_retried(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
-        s = Session(58, make_script(58), options=lambda i: EngineOptions(
+        s = Session(70, make_script(70), options=lambda i: EngineOptions(
             connect_error=ConnectionError("throttled") if i == 1 else None))
         await s.run()
         assert s.ht.handoff_count == 1
@@ -307,19 +336,36 @@ class TestFallbacks:
         # The new stream never pauses after a matched word in strict mode and
         # its last words never match, so only the forced/relaxed rules cut.
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
-        script = make_script(70, seed=9)
-        s = Session(70, script, cfg=_cfg(handoff_window=20.0, handoff_overlap=5.0),
-                    options=lambda i: EngineOptions(garble=i == 1))
+        script = make_script(85, seed=9)
+        s = Session(85, script, options=lambda i: EngineOptions(garble=i == 1))
         await s.run()
         assert s.ht.handoff_count == 1
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: forced after 4") and float(line.split("agreement ")[1].split("s/")[0]) < 1.0
         texts = [w["word"].rstrip("x") for w in s.words()]
         assert texts == [w.text for w in script]
+
+    async def test_forced_cut_time_is_bounded_by_max_overlap(self):
+        script = make_script(85, seed=9)
+        cut_at: list[float] = []
+        s = Session(85, script, options=lambda i: EngineOptions(garble=i == 1))
+        s.ht_cutover = s.ht.cutover
+
+        def spy(info: Any) -> None:
+            cut_at.append(s.clock.t - 1000.0)
+            s.ht_cutover(info)
+
+        s.ht.cutover = spy  # type: ignore[method-assign]
+        s.ht._strategy.host = s.ht  # the strategy calls host.cutover
+        await s.run()
+        # Opened at 35 s; forced at 35 + 40 = 75 s (plus one chunk of slack).
+        assert len(cut_at) == 1 and 75.0 <= cut_at[0] <= 75.5
 
 
 class TestControlMessages:
     async def test_close_during_overlap_keeps_old_stream(self):
-        script = make_script(40)
-        s = Session(40, script)  # candidate opens at 30 s, the session ends at 40 s
+        script = make_script(45)
+        s = Session(45, script)  # candidate opens at 35 s, the session ends before agreement
         await s.run()
         assert s.ht.handoff_count == 0
         assert len(s.engines) == 2 and s.engines[1].closed
@@ -327,7 +373,7 @@ class TestControlMessages:
 
     async def test_configure_is_replayed_and_its_ack_hidden(self):
         cfg_msg = json.dumps({"type": "Configure", "keyterms": ["deepgram"]})
-        s = Session(58, make_script(58))
+        s = Session(70, make_script(70))
         await s.run(before_audio=[cfg_msg])
         b = s.engines[1]
         assert b.sent[0] == cfg_msg  # before any audio
@@ -348,10 +394,10 @@ class TestControlMessages:
 
 class TestAudioFormats:
     async def test_wav_header_is_detected_and_new_stream_gets_raw_params(self):
-        script = make_script(58)
+        script = make_script(70)
         header = b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVE" + b"fmt " + struct.pack(
             "<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16) + b"data" + struct.pack("<I", 0xFFFFFFFF)
-        s = Session(58, script, qs="model=nova-3", header=header)
+        s = Session(70, script, qs="model=nova-3", header=header)
         await s.run()
         assert s.ht.handoff_count == 1
         assert "encoding=linear16" in s.qs_seen[1] and "sample_rate=16000" in s.qs_seen[1]
@@ -360,9 +406,65 @@ class TestAudioFormats:
 
     async def test_unknown_container_disables_handoff(self, caplog):
         caplog.set_level(logging.WARNING, logger="deepgram_sagemaker")
-        s = Session(58, make_script(58), qs="model=nova-3", header=b"OggS" + b"\0" * 60)
+        s = Session(70, make_script(70), qs="model=nova-3", header=b"OggS" + b"\0" * 60)
         s.engines_header_skip = True
         await s.run()
         assert s.ht.handoff_count == 0
         assert len(s.engines) == 1
         assert any("stream handoff disabled" in r.getMessage() for r in caplog.records)
+
+
+class TestAgreement:
+    async def test_mismatch_restarts_the_agreement_clock(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        script = make_script(85, seed=12)
+        # Stream 1 disagrees on words between 36 s and 44 s of audio.
+        s = Session(85, script, options=lambda i: EngineOptions(garble_between=(36.0, 44.0) if i == 1 else None))
+        await s.run()
+        assert s.ht.handoff_count >= 1
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: agreed")
+        anchor = float(line.split("anchor=")[1].split("s ")[0])
+        last_bad = max(w.end for w in script if 36.0 <= w.start < 44.0)
+        assert anchor >= last_bad + 15.0
+        assert_continuous(s)
+
+    async def test_agreement_is_reached_without_mismatch(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        s = Session(70, make_script(70, seed=13))
+        await s.run()
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: agreed")
+        agreed = float(line.split("agreement ")[1].split("s/")[0])
+        assert agreed >= 15.0
+
+    async def test_inconsistent_speakers_prevent_agreement(self, caplog):
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        s = Session(85, make_script(85, seed=14), qs=QS + "&diarize=true",
+                    options=lambda i: EngineOptions(speaker_noise=i == 1))
+        await s.run()
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: forced")
+
+
+class TestTiming:
+    def test_default_open_time(self):
+        cfg = SageMakerConfig(endpoint_name="ep")
+        assert cfg.max_stream_duration == 1500.0
+        assert cfg.handoff_agreement == 30.0
+        assert cfg.handoff_max_overlap == 120.0
+        # A forced cut lands by max_stream_duration, well before 1800 s.
+        assert cfg.handoff_open_at == 1500.0 - 120.0 - 15.0
+        assert cfg.handoff_open_at + 15.0 + cfg.handoff_max_overlap <= cfg.max_stream_duration
+
+    @pytest.mark.parametrize("kw, match", [
+        (dict(max_stream_duration=1800.0), "below the SageMaker"),
+        (dict(handoff_agreement=130.0), "must not exceed"),
+        (dict(handoff_agreement=-1.0), "non-negative"),
+        (dict(handoff_max_overlap=0.0), "handoff_max_overlap must be positive"),
+        (dict(max_stream_duration=130.0), "shorter than max_stream_duration"),
+        (dict(handoff_preroll=-1.0), "handoff_preroll"),
+    ])
+    def test_validation(self, kw, match):
+        with pytest.raises(ValueError, match=match):
+            SageMakerConfig(endpoint_name="ep", **kw)

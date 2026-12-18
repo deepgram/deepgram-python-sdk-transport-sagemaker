@@ -20,11 +20,12 @@ from typing import Any, Callable, Protocol
 
 
 class Mode(enum.Enum):
-    """How strict the anchor search is. The transport moves from STRICT to
-    RELAXED to FORCED as the old stream approaches ``max_stream_duration``."""
+    """STRICT: cut over only after the streams agree for ``handoff_agreement``
+    seconds, at a clean anchor. FORCED: the overlap has lasted
+    ``handoff_max_overlap`` seconds (or the old stream reached
+    ``max_stream_duration``); cut at the best boundary available."""
 
     STRICT = "strict"
-    RELAXED = "relaxed"
     FORCED = "forced"
 
 
@@ -51,6 +52,8 @@ class CutoverInfo:
 
     anchor: float
     reason: str
+    agreed: bool = False  # True: cut after agreement; False: forced
+    agreement: float = 0.0  # seconds of unbroken agreement reached
     matched_words: int = 0
     compared_words: int = 0
     speaker_map: dict[int, int] | None = None
@@ -64,7 +67,7 @@ class HandoffHost(Protocol):
     def now(self) -> float: ...
     def send_control(self, stream: StreamInfo, message: str) -> None: ...
     @property
-    def overlap(self) -> float: ...
+    def agreement(self) -> float: ...
 
 
 class HandoffStrategy:
