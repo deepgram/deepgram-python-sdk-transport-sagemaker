@@ -114,6 +114,17 @@ class TestFluxHandoff:
         assert len(ends) == 1
         assert [m["event"] for m in turns].count("StartOfTurn") == 1
 
+    async def test_words_trailing_the_audio_window_still_agree(self, caplog):
+        """The old stream reports a turn's words 2 s after its audio window
+        has passed them; a word only the new stream has so far is not a
+        disagreement."""
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        s = _session(85, seed=5, options=lambda i: EngineOptions(word_lag=2.0 if i == 0 else 0.0))
+        await s.run()
+        line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("handoff #1"))
+        assert line.startswith("handoff #1: agreed")
+        assert_turns_continuous(s)
+
     async def test_disagreeing_stream_is_cut_by_force_at_max_overlap(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
         s = _session(85, seed=4, options=lambda i: EngineOptions(garble=i == 1))

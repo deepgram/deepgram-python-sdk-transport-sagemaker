@@ -22,7 +22,9 @@ Flux reports speech as numbered turns (``TurnInfo`` messages with
 
 Turns can be long (tens of seconds without a pause), so agreement also
 counts the words of turns still in progress, up to ``STABLE_SECONDS`` behind
-both streams' latest audio window. Once the streams have agreed while A is
+both streams' latest audio window and never past the start of the last word
+of a turn in progress (Flux can report a turn's words, and its StartOfTurn,
+a few seconds after its audio window has passed them). Once the streams have agreed while A is
 inside a turn, the cut is made inside it, at the end of an A word that B
 has too: the session turn keeps A's words up to that point and takes B's
 words after it. Every later message of that B turn is rewritten the same
@@ -48,9 +50,11 @@ MATCH_TOLERANCE = 0.4  # seconds between A's and B's last word of a turn
 HARD_CUT_AFTER = 10.0  # seconds past the deadline before cutting inside a turn
 EDGE_SECONDS = 0.3
 HISTORY_SECONDS = 180.0
-# Words of a turn in progress count for agreement only this far behind the
-# stream's latest audio window: the last words of a turn can still change.
-STABLE_SECONDS = 1.5
+# Words count for agreement only this far behind the stream's latest audio
+# window. Measured on Flux STT: a turn's words are first reported up to about
+# 4 s after the audio window has passed them, and StartOfTurn up to about 4 s
+# after the turn's first word.
+STABLE_SECONDS = 5.0
 # Seconds of agreement inside a turn before cutting there instead of waiting
 # for the turn to end.
 IN_TURN_WAIT = 4.0
@@ -271,8 +275,18 @@ class ListenV2Strategy(HandoffStrategy):
 
     def _coverage(self) -> float:
         """Audio both streams have settled: their latest audio windows, less
-        a margin for the last words of a turn in progress."""
-        return min(self.a_window_end, self.b_window_end) - STABLE_SECONDS
+        a margin, and not past the start of the last word of a turn in
+        progress. Flux can report a turn's latest words a few seconds after
+        its audio window has passed them, and the last word can still change."""
+        a = _settled(self.a_window_end, _words({"words": self.a_open}) if self.a_in_turn else None,
+                     self.a_turn_start)
+        b_open = None
+        for _idx, turn in sorted(self.b_turns.items()):
+            if turn.started and not turn.ended:
+                b_open = turn
+        b = _settled(self.b_window_end, b_open.words if b_open is not None else None,
+                     b_open.window_start if b_open is not None else None)
+        return min(a, b)
 
     def _a_words(self) -> list[Word]:
         return self.recent + [Word(t, st, en) for t, st, en in _words({"words": self.a_open})]
@@ -456,6 +470,19 @@ class ListenV2Strategy(HandoffStrategy):
         for msg in emit:
             self._finish_emit(new, msg, None)
         self.host.cutover(info)
+
+
+def _settled(window_end: float, open_words: list[tuple[str, float, float]] | None,
+             open_start: float | None) -> float:
+    """How far one stream's words are settled. ``open_words`` is None when
+    the stream is not in a turn."""
+    settled = window_end - STABLE_SECONDS
+    if open_words is not None:
+        if open_words:
+            settled = min(settled, open_words[-1][1])
+        elif open_start is not None:
+            settled = min(settled, open_start)
+    return settled
 
 
 def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, window_start: float) -> None:

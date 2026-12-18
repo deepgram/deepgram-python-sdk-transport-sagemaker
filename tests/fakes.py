@@ -71,6 +71,7 @@ class EngineOptions:
     fail_at: float | None = None  # raise after this much local audio
     connect_error: Exception | None = None
     header_bytes: int = 0  # bytes to skip before audio (WAV header)
+    word_lag: float = 0.0  # Flux: seconds a turn's words trail its audio window
 
 
 class FakeV1Engine:
@@ -287,14 +288,15 @@ class FakeV2Engine(FakeV1Engine):
             return
         while self.turn < len(self.turns):
             words = self.turns[self.turn]
-            heard = [x for x in words if x[2] <= pos]
+            lag = self.opts.word_lag
+            heard = [x for x in words if x[2] <= pos - lag]
             if not heard:
                 break
             if not self.started:
                 self.started = True
                 self._turn_msg("StartOfTurn", heard, pos)
                 self.next_update = pos + self.update_every
-            if pos >= words[-1][2] + self.eot_delay:
+            if pos >= words[-1][2] + max(self.eot_delay, lag):
                 self._turn_msg("EndOfTurn", words, pos)
                 self.turn += 1
                 self.started = False
