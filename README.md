@@ -257,8 +257,9 @@ like one stream, but these differences remain:
   same words, but a stream that starts mid-session can transcribe some
   passages differently from one that has run since the start. In live tests
   on hard, old radio audio (6 minutes, 9 handoffs at test settings) that was
-  41 of 1389 words (about 3 %), mostly away from the cuts; on clear speech
-  it was 0. At the cut itself the two streams agree, and no word is lost or
+  17 to 47 of about 1390 words (1-3 %, depending on the audio format), mostly
+  away from the cuts, where two single streams differed by 0 to 3 words; on
+  clear speech it was 0. At the cut itself the two streams agree, and no word is lost or
   repeated. With the default settings a handoff happens about every 23
   minutes, so far fewer passages are affected.
 - The session `Metadata` has an extra `handoff` field.
