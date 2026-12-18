@@ -33,7 +33,8 @@ async def _settle(n: int = 20) -> None:
 
 class Session:
     def __init__(self, duration: float, script: list[SW], qs: str = QS, cfg: SageMakerConfig | None = None,
-                 options: Callable[[int], EngineOptions] | None = None, header: bytes = b"") -> None:
+                 options: Callable[[int], EngineOptions] | None = None, header: bytes = b"",
+                 engine_cls: type[FakeV1Engine] = FakeV1Engine, path: str = "v1/listen") -> None:
         self.duration = duration
         self.script = script
         self.tape = make_tape(duration)
@@ -49,11 +50,11 @@ class Session:
             opts = self.options(i)
             if i == 0 and header:
                 opts.header_bytes = len(header)
-            e = FakeV1Engine(self.tape, script, q, opts, request_id=f"req-{i}")
+            e = engine_cls(self.tape, script, q, opts, request_id=f"req-{i}")
             self.engines.append(e)
             return e
 
-        self.ht = HandoffTransport(cfg or _cfg(), "v1/listen", qs, inner_factory=factory, clock=self.clock,
+        self.ht = HandoffTransport(cfg or _cfg(), path, qs, inner_factory=factory, clock=self.clock,
                                    tick_interval=3600)
         self.out: list[Any] = []
 

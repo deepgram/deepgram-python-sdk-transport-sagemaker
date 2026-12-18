@@ -226,3 +226,88 @@ class FakeClock:
 
     def __call__(self) -> float:
         return self.t
+
+
+class FakeV2Engine(FakeV1Engine):
+    """Fake ``v2/listen`` (Flux STT) stream: turns are runs of words with
+    pauses under ``turn_gap`` seconds."""
+
+    turn_gap = 0.5
+    eot_delay = 0.4
+    update_every = 0.25
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.seq = 0
+        self.turns: list[list[tuple[SW, float, float]]] | None = None
+        self.turn = 0  # local index of the current or next turn
+        self.started = False
+        self.next_update = 0.0
+
+    def _put(self, msg: dict[str, Any]) -> None:
+        msg["sequence_id"] = self.seq
+        self.seq += 1
+        self.q.put_nowait(json.dumps(msg))
+
+    def _build_turns(self) -> None:
+        turns: list[list[tuple[SW, float, float]]] = []
+        for w, s, e in self._heard():
+            if turns and s - turns[-1][-1][2] <= self.turn_gap:
+                turns[-1].append((w, s, e))
+            else:
+                turns.append([(w, s, e)])
+        self.turns = turns
+
+    def _turn_msg(self, event: str, words: list[tuple[SW, float, float]], pos: float) -> None:
+        ws = [{"word": w.text, "confidence": 0.9, "start": round(s, 6), "end": round(e, 6)} for w, s, e in words]
+        self._put({
+            "type": "TurnInfo", "request_id": self.request_id, "event": event, "turn_index": self.turn,
+            "audio_window_start": round(words[0][1] if words else pos, 6), "audio_window_end": round(pos, 6),
+            "transcript": " ".join(w["word"] for w in ws), "words": ws, "end_of_turn_confidence": 0.5,
+        })
+
+    def _advance(self) -> None:
+        pos = self._local_pos()
+        if self.offset is not None and self.turns is None:
+            self._build_turns()
+            self._put({"type": "Connected", "request_id": self.request_id})
+        if self.opts.fail_at is not None and pos >= self.opts.fail_at and not self.ended:
+            self.ended = True
+            self.q.put_nowait(ConnectionError("stream reset"))
+            return
+        if self.ended or self.turns is None:
+            return
+        while self.turn < len(self.turns):
+            words = self.turns[self.turn]
+            heard = [x for x in words if x[2] <= pos]
+            if not heard:
+                break
+            if not self.started:
+                self.started = True
+                self._turn_msg("StartOfTurn", heard, pos)
+                self.next_update = pos + self.update_every
+            if pos >= words[-1][2] + self.eot_delay:
+                self._turn_msg("EndOfTurn", words, pos)
+                self.turn += 1
+                self.started = False
+                continue
+            if pos >= self.next_update:
+                self._turn_msg("Update", heard, pos)
+                self.next_update = pos + self.update_every
+            break
+        else:
+            return
+        if not self.started and pos >= self.next_update:
+            self._turn_msg("Update", [], pos)  # idle update for the next turn
+            self.next_update = pos + 1.0
+
+    async def send(self, data: Any) -> None:
+        if isinstance(data, str) and json.loads(data).get("type") == "CloseStream":
+            if self.turns is not None and self.started and self.turn < len(self.turns):
+                self._turn_msg("EndOfTurn", [x for x in self.turns[self.turn] if x[2] <= self._local_pos()],
+                               self._local_pos())
+            if not self.ended:
+                self.ended = True
+                self.q.put_nowait(None)
+            return
+        await super().send(data)

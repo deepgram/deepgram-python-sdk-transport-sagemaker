@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from .audio import format_from_query, query_params
 from .listen_v1 import ListenV1Strategy
+from .listen_v2 import ListenV2Strategy
 from .strategy import (
     CutoverInfo,
     HandoffHost,
@@ -21,6 +22,7 @@ from .strategy import (
 from .transport import HandoffTransport
 
 register_strategy("v1/listen", ListenV1Strategy)
+register_strategy("v2/listen", ListenV2Strategy)
 
 
 def handoff_unsupported_reason(invocation_path: str, query_string: str) -> str | None:
@@ -44,6 +46,7 @@ __all__ = [
     "HandoffStrategy",
     "HandoffTransport",
     "ListenV1Strategy",
+    "ListenV2Strategy",
     "Mode",
     "Role",
     "StreamInfo",
