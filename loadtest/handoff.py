@@ -472,6 +472,17 @@ def _shape_problems(run: Run, api: str, base: Run | None) -> list[str]:
 HANDOFF_RE = re.compile(r"handoff #(\d+): (agreed|forced) after ([\d.]+)s of overlap, agreement ([\d.]+)s/([\d.]+)s")
 
 
+def _diff_ops(ref: list[W], hyp: list[W]) -> list[tuple[str, list[W], list[W]]]:
+    import difflib
+
+    sm = difflib.SequenceMatcher(a=[_norm(w.text) for w in ref], b=[_norm(w.text) for w in hyp], autojunk=False)
+    return [(op, ref[i1:i2], hyp[j1:j2]) for op, i1, i2, j1, j2 in sm.get_opcodes() if op != "equal"]
+
+
+def _fmt_plain(ws: list[W]) -> str:
+    return " ".join(f"{w.text}@{w.start:.2f}" for w in ws)
+
+
 def _expected_handoffs(audio_seconds: float, cfg: SageMakerConfig) -> tuple[int, int]:
     """Bounds on the handoff count for a real-time run.
 
@@ -523,7 +534,8 @@ def _relabel_bound(pairs: list[tuple[W, W]]) -> tuple[int, int]:
 
 
 def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list[str], reference: str | None,
-            audio_seconds: float, cfg: SageMakerConfig, taps: list[list[dict[str, Any]]] | None = None) -> int:
+            audio_seconds: float, cfg: SageMakerConfig, taps: list[list[dict[str, Any]]] | None = None,
+            control: Run | None = None) -> int:
     print("=" * 78)
     handoff_lines = [line for line in logs if line.startswith("handoff #")]
     anchors = [float(m.group(1)) for line in handoff_lines for m in [re.search(r"anchor=([\d.]+)s", line)] if m]
@@ -585,9 +597,19 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         near = lambda w: any(abs((w.start + w.end) / 2 - t) < 5.0 for t in anchors)  # noqa: E731
         e_near, n_near = _wer_words([w for w in base.words if near(w)], [w for w in handoff.words if near(w)])
         e_far, n_far = _wer_words([w for w in base.words if not near(w)], [w for w in handoff.words if not near(w)])
-        print(f"word errors vs baseline: within +-5 s of anchors {e_near}/{n_near}"
-              f" ({e_near / n_near if n_near else 0:.4f}); elsewhere {e_far}/{n_far}"
+        print(f"word errors handoff  vs baseline: total {e_near + e_far}/{n_near + n_far}; within +-5 s of anchors"
+              f" {e_near}/{n_near} ({e_near / n_near if n_near else 0:.4f}); elsewhere {e_far}/{n_far}"
               f" ({e_far / n_far if n_far else 0:.4f})")
+        if control is not None:
+            if control.errors:
+                warns.append(f"baseline2 run had errors: {'; '.join(control.errors)}")
+            c_near, _ = _wer_words([w for w in base.words if near(w)], [w for w in control.words if near(w)])
+            c_far, _ = _wer_words([w for w in base.words if not near(w)], [w for w in control.words if not near(w)])
+            cwer = compute_wer(base.transcript, control.transcript)
+            print(f"word errors baseline2 vs baseline: total {c_near + c_far}/{n_near + n_far}; within +-5 s of "
+                  f"anchors {c_near}/{n_near}; elsewhere {c_far}/{n_far}  (nondeterminism floor)")
+            print(f"WER handoff vs baseline {wer:.4f}  |  WER baseline2 vs baseline "
+                  f"{cwer:.4f}" if wer is not None and cwer is not None else "WER n/a")
     if reference:
         for run in [handoff] + ([base] if base else []):
             wer = compute_wer(reference, run.transcript)
@@ -597,6 +619,10 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     mapping = _best_label_mapping(pairs)
     dup_total = 0
     flips: list[str] = []
+    seam_total: list[int] = []
+    raw_streams = _stream_words(taps, logs) if taps else []
+    raw_offsets = {int(m.group(1)): float(m.group(2)) for line in logs
+                   for m in [re.search(r"stream (\d+) open after [\d.]+s; audio offset ([\d.]+)s", line)] if m}
     for i, t in enumerate(anchors, 1):
         print(f"-- anchor {i} at {t:.3f}s")
         fmt_w = lambda ws: " ".join(  # noqa: E731
@@ -606,10 +632,34 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
             print("   baseline: " + fmt_w(_window(base.words, t - 3, t + 3)))
             errs, n = _wer_words(_window(base.words, t - 5, t + 5), _window(handoff.words, t - 5, t + 5))
             print(f"   local word errors +-5 s vs baseline: {errs}/{n}")
+            for label, other in (("handoff", handoff), ("baseline2", control)):
+                if other is None:
+                    continue
+                ops = _diff_ops(_window(base.words, t - 5, t + 5), _window(other.words, t - 5, t + 5))
+                print(f"   {label} vs baseline diffs +-5 s: {len(ops)}")
+                for op, bb, hh in ops:
+                    side = "before" if (bb or hh)[0].start < t else "after"
+                    print(f"      {op:7} {side:6} baseline [{_fmt_plain(bb)}] {label} [{_fmt_plain(hh)}]")
+        if raw_streams and i < len(raw_streams):
+            # The seam: on the audio both streams transcribed near the cut
+            # (B from its offset, A until it stopped getting audio), do they
+            # say the same words?
+            a_end = max((w.end for w in raw_streams[i - 1]), default=t)
+            lo_s, hi_s = max(t - 5, raw_offsets.get(i, 0.0) + 1.0), min(t + 5, a_end - 1.0)
+            ops = _diff_ops(_window(raw_streams[i - 1], lo_s, hi_s), _window(raw_streams[i], lo_s, hi_s))
+            seam_total.append(len(ops))
+            print(f"   stream {i - 1} vs stream {i} on audio both transcribed ({lo_s:.1f}-{hi_s:.1f}s): "
+                  f"{len(ops)} diffs")
+            for op, bb, hh in ops:
+                print(f"      {op:7} stream {i - 1} [{_fmt_plain(bb)}] stream {i} [{_fmt_plain(hh)}]")
         before = _window(handoff.words, t - 2, t)
         after = _window(handoff.words, t, t + 2)
+        # A repeat counts only if the baseline does not repeat there too.
+        base_near = [_norm(w.text) for w in _window(base.words, t - 2, t + 2)] if base is not None else []
+        base_pairs = set(zip(base_near, base_near[1:]))
         dups = [(a.text, b.text) for a in before[-2:] for b in after[:2]
-                if _norm(a.text) == _norm(b.text) and abs(b.start - a.start) < 1.0]
+                if _norm(a.text) == _norm(b.text) and abs(b.start - a.start) < 1.0
+                and (_norm(a.text), _norm(b.text)) not in base_pairs]
         dup_total += len(dups)
         prev = [w for w in handoff.words if w.end <= t + 0.5]
         nxt = [w for w in handoff.words if prev and w.start >= prev[-1].end - 1e-6]
@@ -635,6 +685,9 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                 print(f"   cutover words: '{pb[0][1].text}' s{pb[0][1].speaker} | '{pa[0][1].text}' "
                       f"s{pa[0][1].speaker} (baseline s{pb[0][0].speaker} | s{pa[0][0].speaker})")
     checks.append(("no repeated words across anchors", dup_total == 0, f"{dup_total} repeats"))
+    if seam_total:
+        checks.append(("old and new stream agree near every cut", sum(seam_total) == 0,
+                       f"diffs per cut {seam_total}"))
     if args.diarize:
         maps = [line.split("speaker_map=")[1] for line in handoff_lines if "speaker_map=" in line]
         print(f"speaker maps per handoff (new stream label -> session label): {maps}")
@@ -693,6 +746,8 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         Path(args.out).write_text(json.dumps({
             "handoff": [w.__dict__ for w in handoff.words],
             "baseline": [w.__dict__ for w in base.words] if base else None,
+            "baseline2": [w.__dict__ for w in control.words] if control else None,
+            "streams": [[w.__dict__ for w in ws] for ws in raw_streams],
             "logs": logs,
         }, indent=1))
 
@@ -735,25 +790,29 @@ async def _amain(args: argparse.Namespace) -> int:
 
     handoff = Run("handoff")
     base = None if args.no_baseline else Run("baseline")
+    control = None if (args.no_baseline or args.no_control) else Run("baseline2")
     print(f"streaming {len(pcm) / (2 * channels * sample_rate):.1f}s of audio ({sample_rate} Hz, {channels} ch) "
           f"at {args.speed}x; api={args.api} model={args.model} diarize={args.diarize} "
           f"max_stream_duration={args.max_stream_duration}s agreement={args.agreement}s "
           f"max_overlap={args.max_overlap}s target={'cloud' if args.cloud else endpoint}")
-    start_at = time.monotonic() + 3.0
-    tasks = [_stream(client, factory, "handoff", handoff, args, pcm, header, (sample_rate, channels), start_at)]
+    start_at = time.monotonic() + 4.0
+    # The factory reads ``mode`` when the SDK opens the connection; open them
+    # one after the other so each gets the right transport. All runs start
+    # sending at ``start_at``.
+    runs: list[tuple[str, Run]] = [("handoff", handoff)]
     if base is not None:
-        # The factory reads ``mode`` when the SDK opens the connection; open
-        # them one after the other so each gets the right transport.
-        t1 = asyncio.create_task(tasks[0])
+        runs.append(("baseline", base))
+    if control is not None:
+        runs.append(("baseline", control))
+    tasks = []
+    for mode, run in runs:
+        tasks.append(asyncio.create_task(_stream(client, factory, mode, run, args, pcm, header,
+                                                 (sample_rate, channels), start_at)))
         await asyncio.sleep(1.0)
-        t2 = asyncio.create_task(_stream(client, factory, "baseline", base, args, pcm, header,
-                                         (sample_rate, channels), start_at))
-        await asyncio.gather(t1, t2)
-    else:
-        await tasks[0]
+    await asyncio.gather(*tasks)
     reference = Path(args.reference).read_text() if args.reference else None
     return _report(args, handoff, base, capture.lines, reference, len(pcm) / (2 * sample_rate), handoff_cfg,
-                   factory.taps)
+                   factory.taps, control)
 
 
 def _load_audio(args: argparse.Namespace) -> tuple[bytes, int]:
@@ -820,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speed", type=float, default=1.0, help="pacing multiplier (1.0 = real time)")
     p.add_argument("--send-wav", action="store_true", help="send the WAV header instead of raw parameters")
     p.add_argument("--no-baseline", action="store_true")
+    p.add_argument("--no-control", action="store_true",
+                   help="skip the second single-stream run (baseline2) that measures the nondeterminism floor")
     p.add_argument("--reference", help="reference transcript text file")
     p.add_argument("--cloud", action="store_true", help="use the hosted Deepgram API instead of SageMaker")
     p.add_argument("--out", help="write words and logs as JSON")
