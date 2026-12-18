@@ -51,7 +51,9 @@ def with_raw_format(query_string: str, fmt: AudioFormat) -> str:
     """Return ``query_string`` with explicit raw-audio parameters."""
     pairs = [(k, v) for k, v in parse_qsl(query_string, keep_blank_values=True)
              if k not in ("encoding", "sample_rate", "channels")]
-    pairs += [("encoding", fmt.encoding), ("sample_rate", str(fmt.sample_rate)), ("channels", str(fmt.channels))]
+    pairs += [("encoding", fmt.encoding), ("sample_rate", str(fmt.sample_rate))]
+    if fmt.channels != 1:  # 1 is the default; Flux STT rejected sessions that sent it
+        pairs.append(("channels", str(fmt.channels)))
     return urlencode(pairs)
 
 

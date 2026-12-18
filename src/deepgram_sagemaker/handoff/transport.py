@@ -39,6 +39,9 @@ from .strategy import CutoverInfo, HandoffStrategy, Mode, Role, StreamInfo, stra
 
 # Delay before trying again when the candidate stream fails to open.
 CANDIDATE_RETRY_DELAY = 5.0
+# Consecutive next streams that fail (cannot open or report an error) before
+# the handoff is turned off for the session.
+MAX_CANDIDATE_FAILURES = 5
 # Size of the pieces the pre-roll audio is sent in.
 PREROLL_CHUNK_BYTES = 8192
 
@@ -122,6 +125,7 @@ class HandoffTransport(SageMakerTransport):
         self._candidate: _Stream | None = None
         self._connecting = False
         self._next_attempt = 0.0
+        self._candidate_failures = 0
         self._configure_history: list[str] = []
         self._tasks: set[asyncio.Task[Any]] = set()
         self._ticker: asyncio.Task[None] | None = None
@@ -150,6 +154,7 @@ class HandoffTransport(SageMakerTransport):
         if old is None or new is None:
             return
         now = self.now()
+        self._candidate_failures = 0
         old.info.role = Role.DRAINING
         new.info.role = Role.PRIMARY
         self._primary, self._candidate = new, None
@@ -308,6 +313,7 @@ class HandoffTransport(SageMakerTransport):
             logger.warning("stream handoff: stream %d failed to open: %s; retrying in %.0fs", index,
                            _summarize(exc), CANDIDATE_RETRY_DELAY)
             self._connecting = False
+            self._count_candidate_failure()
             self._next_attempt = self.now() + CANDIDATE_RETRY_DELAY
             self._spawn(self._close_inner(s))
             return
@@ -373,6 +379,11 @@ class HandoffTransport(SageMakerTransport):
             if retry:
                 self._next_attempt = self.now() + CANDIDATE_RETRY_DELAY
             self._spawn(self._close_inner(s))
+
+    def _count_candidate_failure(self) -> None:
+        self._candidate_failures += 1
+        if self._candidate_failures >= MAX_CANDIDATE_FAILURES:
+            self._disable(f"{self._candidate_failures} next streams in a row failed")
 
     def _fail_safe(self) -> None:
         """A strategy error must not break the session: keep the primary."""
@@ -457,6 +468,16 @@ class HandoffTransport(SageMakerTransport):
             if s.info.role is Role.PRIMARY:
                 self._out.put_nowait(msg)
             return
+        if s.info.role is Role.CANDIDATE and '"Error"' in msg and s is self._candidate:
+            try:
+                data = json.loads(msg)
+            except ValueError:
+                data = None
+            if isinstance(data, dict) and data.get("type") == "Error":
+                # Never cut over to a stream that rejected the session.
+                self._count_candidate_failure()
+                self._abort_candidate(f"it returned an error: {data.get('description') or data.get('message')}")
+                return
         try:
             self._strategy.on_message(s.info, msg)
         except Exception:  # noqa: BLE001

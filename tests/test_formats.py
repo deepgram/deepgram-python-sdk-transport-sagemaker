@@ -385,3 +385,11 @@ def test_matroska_laced_frames(flags: int, lace: bytes) -> None:
         frames = [b"\x10ab", b"\x20abcd", b"\x30x"]
     data = _simple_block(flags, lace, frames)
     assert MatroskaParser()._frames(data, 3, SIMPLE_BLOCK) == [0x10, 0x20, 0x30]
+
+
+def test_wav_next_query_leaves_out_default_channels() -> None:
+    from deepgram_sagemaker.handoff.audio import AudioFormat, with_raw_format
+
+    assert with_raw_format("model=flux-general-en", AudioFormat("linear16", 16000, 1)) == (
+        "model=flux-general-en&encoding=linear16&sample_rate=16000")
+    assert with_raw_format("channels=2", AudioFormat("linear16", 8000, 2)).endswith("&channels=2")
