@@ -296,3 +296,80 @@ async def test_transport_gives_next_stream_a_decodable_start(name: str, tmp_path
     # It received everything from its offset to what has been sent so far.
     assert seconds + offset == pytest.approx(ht.audio_seconds, abs=0.5)
     await ht.close()
+
+
+def _pink_noise_vorbis(tmp: Path, fmt: str) -> bytes:
+    assert FFMPEG is not None
+    r = subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i",
+                        "anoisesrc=d=12:c=pink:r=16000,aformat=channel_layouts=mono",
+                        "-c:a", "libvorbis", "-f", fmt, "-"], capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        pytest.skip("ffmpeg cannot encode Vorbis")
+    return r.stdout
+
+
+def _pcm(data: bytes) -> list[int]:
+    assert FFMPEG is not None
+    r = subprocess.run([FFMPEG, "-v", "error", "-i", "-", "-f", "s16le", "-ac", "1", "-"],
+                       input=data, capture_output=True, check=True)
+    return list(struct.unpack(f"<{len(r.stdout) // 2}h", r.stdout))
+
+
+@needs_ffmpeg
+def test_vorbis_block_sizes_reproduce_granule_positions(tmp_path: Path) -> None:
+    from deepgram_sagemaker.handoff.formats.vorbis import VorbisBlocks
+
+    data = _pink_noise_vorbis(tmp_path, "ogg")
+    packets: list[bytes] = []
+    partial = b""
+    granules: list[tuple[int, int]] = []  # (packets completed, granule position)
+    pos = 0
+    while pos < len(data):
+        n = data[pos + 26]
+        lacing = data[pos + 27:pos + 27 + n]
+        p = pos + 27 + n
+        for v in lacing:
+            partial += data[p:p + v]
+            p += v
+            if v < 255:
+                packets.append(partial)
+                partial = b""
+        granules.append((len(packets), struct.unpack_from("<q", data, pos + 6)[0]))
+        pos = p
+    vb = VorbisBlocks(packets[0], packets[2])
+    sizes = [vb.blocksize(pk[0]) for pk in packets[3:]]
+    total = [0]
+    for i, size in enumerate(sizes):
+        total.append(total[-1] + vb.skipped(sizes[i - 1] if i else None, size))
+    for done, granule in granules[2:-1]:
+        assert total[done - 3] == granule
+
+
+@needs_ffmpeg
+def test_ogg_vorbis_cut_is_sample_exact(tmp_path: Path) -> None:
+    """The new stream decodes to exactly the session's samples from its shift
+    on: the first packet, which a decoder returns no audio for, is counted."""
+    data = _pink_noise_vorbis(tmp_path, "ogg")
+    p = DetectingParser()
+    _feed(p, data)
+    cut = p.cut(0, 6.0)
+    assert cut is not None
+    fw = p.forwarder(cut)
+    new = _pcm(p.header() + fw.push(data[cut.offset:]) + fw.flush())
+    old = _pcm(data)
+    start = round(cut.shift * 16000)
+    assert new[2000:10000] == old[start + 2000:start + 10000]
+
+
+@needs_ffmpeg
+def test_matroska_vorbis_cut_counts_the_first_packet(tmp_path: Path) -> None:
+    data = _pink_noise_vorbis(tmp_path, "matroska")
+    p = DetectingParser()
+    _feed(p, data)
+    inner = p.inner
+    assert inner.vorbis is not None
+    cut = p.cut(0, 6.0)
+    assert cut is not None
+    cluster_time = inner._cluster_time[cut.offset] * inner.scale / 1e9
+    # Two short blocks (prev/4 + cur/4) or more past the cluster's timecode.
+    assert cut.shift - cluster_time >= 2 * (inner.vorbis.sizes[0] // 4) / 16000 - 1e-9

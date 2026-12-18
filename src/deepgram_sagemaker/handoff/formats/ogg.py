@@ -6,6 +6,8 @@ from a page boundary on. The pages it gets are renumbered so the sequence
 continues from the headers without a gap, and their granule positions are
 made relative to the cut, so the new stream looks like a file that starts
 there. Time comes from granule positions (48 kHz for Opus, less pre-skip).
+For Vorbis, the cut also accounts for the audio a decoder does not return
+for the first packet it gets (see :mod:`.vorbis`).
 
 Chained or multiplexed Ogg (more than one logical stream) is not supported.
 """
@@ -15,6 +17,7 @@ from __future__ import annotations
 import struct
 
 from .base import AudioParser, ByteBuffer, Cut, Forwarder
+from .vorbis import VorbisBlocks
 
 _NO_GRANULE = 0xFFFFFFFFFFFFFFFF
 
@@ -89,8 +92,13 @@ class OggParser(AudioParser):
         self._codec: tuple[str, int, int, int] | None = None
         self._serial: int | None = None
         self._granule = 0  # granule position at the end of the last page
-        # Granule position at each page start, for pages that start a packet.
+        # Granule position the new stream's first returned sample has, at
+        # each page start that starts a packet.
         self._page_granule: dict[int, int] = {}
+        self._header_packets: list[bytes] = []
+        self._partial = b""
+        self._vorbis: VorbisBlocks | None = None
+        self._last_block: int | None = None  # Vorbis block size of the last packet
 
     def feed(self, data: bytes) -> None:
         self.end += len(data)
@@ -130,19 +138,55 @@ class OggParser(AudioParser):
             self._header += page
             self._header_pages += 1
             self._packets += sum(1 for v in lacing if v < 255)
+            self._collect_headers(page, lacing)
             if self._packets >= n_headers:
                 if self._packets > n_headers or (lacing and lacing[-1] == 255):
                     self.fail(f"Ogg {name} audio shares a page with the headers")
                     return
+                if name == "Vorbis":
+                    try:
+                        self._vorbis = VorbisBlocks(self._header_packets[0], self._header_packets[2])
+                    except (ValueError, IndexError) as exc:
+                        self.fail(f"cannot read the Vorbis headers: {exc}")
+                        return
                 self.ready = True
             return
+        starts = self._packet_starts(page, lacing, flags)
         if not flags & 0x01:  # the page starts a new packet: a cut point
             base = self._granule
+            if self._vorbis is not None:
+                cur = self._vorbis.blocksize(page[starts[0]]) if starts else None
+                base += self._vorbis.skipped(self._last_block, cur)
             self._page_granule[offset] = base
             self._mark(offset, max(0.0, (base - preskip) / rate), base / rate)
+        if self._vorbis is not None:
+            for i in starts:
+                self._last_block = self._vorbis.blocksize(page[i])
         if granule != _NO_GRANULE:
             self._granule = granule
             self.seconds = max(0.0, (granule - preskip) / rate)
+
+    def _collect_headers(self, page: bytes, lacing: bytes) -> None:
+        pos = 27 + len(lacing)
+        for v in lacing:
+            self._partial += page[pos:pos + v]
+            pos += v
+            if v < 255:
+                self._header_packets.append(self._partial)
+                self._partial = b""
+
+    @staticmethod
+    def _packet_starts(page: bytes, lacing: bytes, flags: int) -> list[int]:
+        """Offsets in ``page`` of the first byte of each packet that starts on it."""
+        out = []
+        pos = 27 + len(lacing)
+        starting = not flags & 0x01
+        for v in lacing:
+            if starting and v:
+                out.append(pos)
+            starting = v < 255
+            pos += v
+        return out
 
     def prune(self, offset: int) -> None:
         super().prune(offset)

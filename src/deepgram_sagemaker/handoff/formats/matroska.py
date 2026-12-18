@@ -10,13 +10,17 @@ cluster timecode plus each block's relative timecode.
 
 Cuts are made at Cluster starts. Encoders start a cluster every few seconds
 (at most about 32 s apart for audio, the range of a block's relative
-timecode), so the pre-roll can be longer than ``handoff_preroll``.
+timecode), so the pre-roll can be longer than ``handoff_preroll``. For
+Vorbis, the cut's time also counts the audio a decoder does not return for
+the first packet it gets (see :mod:`.vorbis`), so the cut is marked when the
+cluster's first block is read.
 Segments and Clusters of unknown size are supported.
 """
 
 from __future__ import annotations
 
 from .base import AudioParser, ByteBuffer, Cut, Forwarder
+from .vorbis import VorbisBlocks, xiph_packets
 
 EBML = 0x1A45DFA3
 SEGMENT = 0x18538067
@@ -30,6 +34,7 @@ TIMECODE_SCALE = 0x2AD7B1
 TRACKS = 0x1654AE6B
 TRACK_ENTRY = 0xAE
 CODEC_ID = 0x86
+CODEC_PRIVATE = 0x63A2
 # Segment-level elements: one of these ends a Cluster of unknown size.
 _SEGMENT_LEVEL = {CLUSTER, INFO, TRACKS, 0x114D9B74, 0x1C53BB6B, 0x1254C367, 0x1043A770, 0x1941A469}
 UNKNOWN = -1
@@ -131,6 +136,10 @@ class MatroskaParser(AudioParser):
         self.timecodes: dict[int, tuple[int, int]] = {}
         self._cluster_time: dict[int, int] = {}  # cluster start offset -> timecode
         self._pending_cluster: int | None = None
+        self._private = b""
+        self.vorbis: VorbisBlocks | None = None
+        self._last_block: int | None = None  # Vorbis block size of the last block
+        self._unmarked: tuple[int, float] | None = None  # Vorbis cluster awaiting its first block
 
     @property
     def parsed(self) -> int:
@@ -207,26 +216,32 @@ class MatroskaParser(AudioParser):
                 if self._pending_cluster is not None:
                     t = value * self.scale / 1e9
                     self._cluster_time[self._pending_cluster] = value
-                    self._mark(self._pending_cluster, t, t)
+                    if self.vorbis is None:
+                        self._mark(self._pending_cluster, t, t)
+                    else:
+                        self._unmarked = (self._pending_cluster, t)
                     self._pending_cluster = None
                 buf.consume(hl + size)
             elif eid in (SIMPLE_BLOCK, BLOCK_GROUP):
                 if size == UNKNOWN:
                     self.fail("Matroska block of unknown size")
                     continue
-                need = hl + 16 if eid == BLOCK_GROUP else hl + 4
+                need = hl + 17 if eid == BLOCK_GROUP else hl + 5
                 if len(buf) < min(need, hl + size):
                     return
                 rel = self._block_time(buf.data, hl, eid)
                 if rel is not None:
                     self.seconds = max(self.seconds, (self._cluster_tc + rel) * self.scale / 1e9)
+                if self.vorbis is not None:
+                    self._vorbis_block(buf.data, hl, eid)
                 self._skip = hl + size
             elif size == UNKNOWN:
                 self.fail("Matroska element of unknown size inside a Cluster")
             else:
                 self._skip = hl + size
 
-    def _block_time(self, data: bytes | bytearray, hl: int, eid: int) -> int | None:
+    def _block_start(self, data: bytes | bytearray, hl: int, eid: int) -> tuple[int, int] | None:
+        """``(offset of the block's track number, its length)``."""
         pos = hl
         if eid == BLOCK_GROUP:
             inner = element_header(data, pos)
@@ -234,9 +249,32 @@ class MatroskaParser(AudioParser):
                 return None
             pos += inner[2]
         track = read_vint(data, pos, False)
-        if track is None or pos + track[1] + 2 > len(data):
+        if track is None:
             return None
-        return int.from_bytes(data[pos + track[1]:pos + track[1] + 2], "big", signed=True)
+        return pos, track[1]
+
+    def _block_time(self, data: bytes | bytearray, hl: int, eid: int) -> int | None:
+        start = self._block_start(data, hl, eid)
+        if start is None or start[0] + start[1] + 2 > len(data):
+            return None
+        pos = start[0] + start[1]
+        return int.from_bytes(data[pos:pos + 2], "big", signed=True)
+
+    def _vorbis_block(self, data: bytes | bytearray, hl: int, eid: int) -> None:
+        assert self.vorbis is not None
+        start = self._block_start(data, hl, eid)
+        cur = None
+        if start is not None:
+            pos = start[0] + start[1] + 2  # flags byte
+            if pos + 1 < len(data) and not data[pos] & 0x06:  # one frame, not laced
+                cur = self.vorbis.blocksize(data[pos + 1])
+        if self._unmarked is not None:
+            offset, t = self._unmarked
+            self._unmarked = None
+            if cur is not None or self._last_block is None:
+                t += self.vorbis.skipped(self._last_block, cur) / self.vorbis.rate
+                self._mark(offset, t, t)
+        self._last_block = cur
 
     def _segment_child(self, eid: int, body: bytes) -> None:
         if eid == INFO:
@@ -253,6 +291,14 @@ class MatroskaParser(AudioParser):
             for cid, value in _children(entries[0]):
                 if cid == CODEC_ID:
                     self.codec = value.decode("ascii", "replace")
+                elif cid == CODEC_PRIVATE:
+                    self._private = value
+            if self.codec == "A_VORBIS":
+                try:
+                    packets = xiph_packets(self._private)
+                    self.vorbis = VorbisBlocks(packets[0], packets[2])
+                except (ValueError, IndexError) as exc:
+                    self.fail(f"cannot read the Vorbis headers: {exc}")
 
     def prune(self, offset: int) -> None:
         super().prune(offset)
