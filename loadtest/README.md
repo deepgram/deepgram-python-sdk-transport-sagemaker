@@ -118,3 +118,40 @@ Flag-for-flag with the Java reference. Notable flags:
 - `--transcripts-dir DIR` -- per-connection transcript dump + summary.csv
 - `--write-reference PATH` -- capture model transcripts at concurrency 1
 - `--reference ''` -- explicitly disable WER (smoke runs)
+
+## Stream handoff test
+
+`loadtest/handoff.py` checks the stream handoff end to end. It streams one
+WAV at real-time pace through `AsyncDeepgramClient` twice at once: through the
+handoff transport with test-sized settings (`--max-stream-duration 90
+--agreement 15 --max-overlap 40` by default, so the next stream opens every
+35 s) and through a single stream as the baseline. It reports:
+
+- each handoff: agreed or forced, overlap and agreement seconds, anchor,
+  speaker map;
+- WER against the baseline (and a `--reference`, if given), overall, within
+  5 s of the anchors, and elsewhere;
+- at each anchor, the words on both sides, repeated words, the gap and
+  baseline words inside it;
+- whether the application saw one stream: one request id, one
+  `Connected`/`Metadata`, monotonic results and event times, interim results
+  never before the last final, contiguous Flux sequence ids and turn indexes;
+- with `--diarize`: speakers found in each run, speaker consistency with the
+  baseline under the best global label mapping (overall and per stream
+  segment), and label flips at cutovers.
+
+The last lines are `PASS`/`FAIL` per check and a `RESULT` line; the exit code
+is 0 on PASS.
+
+```bash
+# Nova-3 with diarization. Without --file, a public sample is downloaded and
+# looped to --min-seconds (240 s).
+python -m loadtest.handoff <endpoint> --region us-east-2 --diarize \
+    --max-stream-duration 90 --agreement 15 --max-overlap 40
+
+# Flux STT: v2/listen is selected from the model name.
+python -m loadtest.handoff <flux-endpoint> --region us-east-2 --model flux-general-en
+
+# Same handoff logic against the hosted Deepgram API (needs DEEPGRAM_API_KEY).
+python -m loadtest.handoff --cloud --file ./conversation.wav --diarize
+```

@@ -77,6 +77,12 @@ All time-based fields are `float` seconds (matching `asyncio` convention).
 | `backoff_multiplier` | No | `2.0` | Exponential growth factor between retry attempts. Must be `>= 1.0`. |
 | `retry_budget` | No | `30.0` | Total wall-clock cap across all retry attempts before giving up and surfacing the error to the application. |
 | `max_replay_buffer_bytes` | No | `8 * 1024 * 1024` | Cap on the in-memory replay buffer that holds sent-but-unacked stream events. Set to `0` to disable replay (sent events are dropped on internal reset). |
+| `stream_handoff` | No | `True` | Hand long speech-to-text sessions over to a fresh SageMaker stream before the 30-minute stream limit. See [Long sessions: stream handoff](#long-sessions-stream-handoff). |
+| `max_stream_duration` | No | `1500.0` | Stream age (wall clock) by which the handoff is done, at the latest. Must be below `1800` (the SageMaker limit). |
+| `handoff_agreement` | No | `30.0` | Seconds of audio the old and new streams must agree on, without a break, before the cut. Any mismatch restarts the count. Must be `<= handoff_max_overlap`. |
+| `handoff_max_overlap` | No | `120.0` | Seconds both streams may run before the cut is forced, if they have not agreed by then. The next stream opens at stream age `max_stream_duration - handoff_max_overlap - 15`. |
+| `handoff_preroll` | No | `5.0` | Seconds of recent audio replayed to the next stream when it opens, so it has context. |
+| `handoff_drain_timeout` | No | `10.0` | Max time to wait for the old stream to return its last messages and close. |
 
 ### High-concurrency notes
 
@@ -123,6 +129,109 @@ config = SageMakerConfig(
 
 Set `max_retries=0` to disable internal retry entirely (every transient AWS
 error then surfaces immediately to the application).
+
+## Long sessions: stream handoff
+
+SageMaker closes a bidirectional stream after 30 minutes. For live
+speech-to-text (`client.listen.v1.connect(...)`, for example Nova-3) and Flux
+STT (`client.listen.v2.connect(...)`), the transport hands the session over to
+a fresh stream before that, by default when the stream is 25 minutes old. The
+application keeps one connection and gets one continuous transcript: no gap,
+no repeated words, and timestamps on one timeline that starts at the first
+audio byte. No code change is needed; set `stream_handoff=False` to turn it
+off.
+
+```python
+config = SageMakerConfig(
+    endpoint_name="my-deepgram-endpoint",
+    region="us-east-2",
+    max_stream_duration=1500.0,  # hand off by 25 minutes (the default)
+)
+```
+
+How a handoff works:
+
+1. When the stream is `max_stream_duration - handoff_max_overlap - 15`
+   seconds old (1365 s by default; the 15 s cover connecting), the transport
+   opens the next stream. It sends it the last `handoff_preroll` seconds of
+   audio (kept in memory) and any `Configure` messages the application sent,
+   then the live audio, in parallel with the old stream.
+2. The old stream stays the only source of results. The transport compares
+   the two streams' final words by text and time (and, with `diarize=true`,
+   by speaker label under the best label mapping). It counts how many seconds
+   of audio they have agreed on without a break; any mismatch restarts the
+   count.
+3. Once they have agreed for `handoff_agreement` seconds, the transport cuts
+   at the next clean boundary inside the agreed region: for `v1/listen`, the
+   end of a final result whose last words the new stream has too; for
+   `v2/listen`, an `EndOfTurn` while the new stream is not inside a turn that
+   started earlier.
+4. At the cut, the application gets the old stream's results up to the anchor
+   and the new stream's results after it. The new stream's word times,
+   `start`, `audio_window_*`, `UtteranceEnd` and `SpeechStarted` times move
+   onto the session timeline, speaker labels are mapped, `request_id` is the
+   first stream's, Flux turn indexes and sequence ids keep counting, and the
+   new stream's `Connected` message is hidden.
+5. The old stream stops getting audio, gets `CloseStream`, and is drained and
+   closed.
+
+If the streams have not agreed `handoff_max_overlap` seconds after the new
+stream opened, the cut is forced at the next boundary, with repeats removed by
+time and text; a forced cut is done by `max_stream_duration` at the latest. If
+the old stream fails while the next one is open, the next one takes over at
+once. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
+whether it was agreed or forced, the overlap and agreement seconds, the stream
+ages, the anchor, the matched words and the speaker map.
+
+**Diarization.** With `diarize=true`, the new stream numbers speakers on its
+own. Speaker labels are part of the agreement: the streams agree only while
+the new stream's labels map consistently onto the old stream's. At the cut,
+each word pair the two streams agree on is one vote for "new speaker X is
+known speaker Y". Speakers are mapped in order of votes, one to one; a further
+new label is merged into a known speaker only on strong evidence (at least 3
+votes, 80 % agreement). A new label the mapping does not cover gets the next
+unused id. The mapping applies to every result of the new stream and carries
+over to later handoffs. A known speaker who does not talk during the overlap
+cannot be recognized and gets a new id when they next speak.
+
+**Session `Metadata`.** The `Metadata` message at the end of a session that
+had handoffs carries the first stream's `request_id` and `created`, the total
+audio `duration`, and an extra `handoff` field with the count and every
+stream's request id. Interim `Metadata` from old streams is not passed on.
+
+**Limits.**
+
+- Audio must be uncompressed so it can be split at any byte: raw `linear16`,
+  `linear32`, `mulaw` or `alaw` with `encoding` and `sample_rate` in the
+  request, or a WAV file (PCM, mu-law or A-law), whose header is detected on
+  the first bytes. For compressed or other containerized audio (Opus, FLAC,
+  MP3, Ogg, ...) and for `multichannel=true`, the handoff is turned off with a
+  warning and the stream ends at the SageMaker limit as before.
+- Text-to-speech (`speak`) does not hand off yet. Strategies are selected by
+  request path (`deepgram_sagemaker.handoff.register_strategy`), so one can be
+  added later.
+- During a handoff two streams run for up to `handoff_max_overlap` seconds
+  (plus connect time), so the endpoint serves one extra stream per session
+  for that time, and audio in the overlap is processed twice.
+- A Flux turn that is still open when the cut is forced delays it by up to 10
+  seconds; after that the new stream's open turn continues the old one.
+
+**What an application can still notice.** The transport makes a handoff look
+like one stream, but these differences remain:
+
+- While a cut point is checked, the old stream's results are held back for up
+  to 4 seconds (until the new stream's results reach the same point), so
+  results can arrive a little later than usual around a cut. Interim results
+  in that time are dropped.
+- Words near the cut come from two different streams. They can differ
+  slightly from what a single stream would have returned (a different word or
+  punctuation choice), as two runs of the same model can.
+- The session `Metadata` has an extra `handoff` field.
+- A speaker who is silent for the whole overlap gets a new speaker id when
+  they speak again.
+
+To check a handoff end to end against an endpoint, run
+[`loadtest/handoff.py`](loadtest/handoff.py) (`python -m loadtest.handoff --help`).
 
 ## AWS Credentials
 

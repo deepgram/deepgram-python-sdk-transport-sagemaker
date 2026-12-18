@@ -5,27 +5,36 @@ at the same time: once through the handoff transport with a short
 ``max_stream_duration`` (so it hands off every N seconds), and once through a
 single stream with handoff disabled (the baseline). Then it compares them:
 
-* number of handoffs, the anchor of each, and the speaker map (from the log);
+* number of handoffs; for each, whether the streams agreed or the cut was
+  forced, the overlap and agreement seconds, the anchor and the speaker map
+  (from the log);
 * WER of the handoff transcript against the baseline (and against a
-  reference transcript, if given), for the whole file and for +-5 s around
-  each anchor;
+  reference transcript, if given): overall, within +-5 s of the anchors, and
+  elsewhere;
 * boundary checks at each anchor: timestamps never go backwards, no word is
   repeated across the anchor, and no gap opens that the baseline does not
   have;
-* for ``diarize=true``, how often the handoff speaker labels agree with the
-  baseline labels under one fixed label mapping, before and after each
-  anchor.
+* single-stream shape: what the application receives must look like one
+  stream (one request id, one Connected/Metadata, monotonic Results,
+  UtteranceEnd and SpeechStarted times, interim results never before the
+  last final, contiguous Flux sequence ids and turn indexes, no message type
+  the baseline does not send);
+* for ``diarize=true``: both runs find 2+ speakers; speaker consistency with
+  the baseline (share of aligned words whose labels match under the best
+  global label mapping), overall and per stream segment; and no label flip
+  at a cutover while the baseline says the same person keeps talking.
 
 Usage (SageMaker endpoint)::
 
     # Nova-3, with diarization; downloads a public two-speaker sample when
     # --file is omitted and loops it to --min-seconds.
     python -m loadtest.handoff my-endpoint --region us-east-2 \\
-        --model nova-3 --language en --diarize --max-stream-duration 60
+        --model nova-3 --language en --diarize \\
+        --max-stream-duration 90 --agreement 15 --max-overlap 40
 
     # Flux STT (v2/listen is selected from the model name)
     python -m loadtest.handoff my-flux-endpoint --region us-east-2 \\
-        --model flux-general-en --max-stream-duration 60
+        --model flux-general-en --max-stream-duration 90 --agreement 15 --max-overlap 40
 
 The last block of the output is a PASS/FAIL summary; the exit code is 0 on
 PASS and 1 on FAIL.
@@ -94,6 +103,7 @@ class Run:
     metadata: list[dict[str, Any]] = field(default_factory=list)
     other: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
+    msgs: list[dict[str, Any]] = field(default_factory=list)  # every JSON message, in order
 
     @property
     def transcript(self) -> str:
@@ -198,6 +208,7 @@ def _collect(run: Run, msg: Any, api: str) -> None:
     if isinstance(msg, (bytes, bytearray)):
         return
     data = json.loads(msg) if isinstance(msg, str) else msg
+    run.msgs.append(data)
     t = data.get("type")
     run.other[t] = run.other.get(t, 0) + 1
     if t == "Results" and data.get("is_final"):
@@ -286,31 +297,47 @@ def _wer_words(ref: list[W], hyp: list[W]) -> tuple[int, int]:
     return edit_distance(r, h), len(r)
 
 
-def _speaker_agreement(base: list[W], hyp: list[W], lo: float, hi: float, mapping: dict[int, int]) -> tuple[int, int]:
-    """Words in [lo, hi) whose handoff label equals mapping[baseline label]."""
-    agree = total = 0
-    bi = {round((w.start + w.end) / 2, 1): w for w in _window(base, lo, hi)}
-    for w in _window(hyp, lo, hi):
-        if w.speaker is None:
-            continue
-        for d in (0.0, -0.1, 0.1, -0.2, 0.2):
-            b = bi.get(round((w.start + w.end) / 2 + d, 1))
-            if b is not None and _norm(b.text) == _norm(w.text) and b.speaker is not None:
-                total += 1
-                agree += int(mapping.get(b.speaker) == w.speaker)
-                break
-    return agree, total
+def _aligned(base: list[W], hyp: list[W], chunk: float = 60.0) -> list[tuple[W, W]]:
+    """Pairs of baseline and handoff words with the same text at about the
+    same time, aligned chunk by chunk (the alignment is quadratic)."""
+    from deepgram_sagemaker.handoff.words import Word, align
+
+    if not base or not hyp:
+        return []
+    end = max(base[-1].end, hyp[-1].end)
+    out: list[tuple[W, W]] = []
+    lo = 0.0
+    while lo <= end:
+        b = [w for w in base if lo <= (w.start + w.end) / 2 < lo + chunk]
+        h = [w for w in hyp if lo <= (w.start + w.end) / 2 < lo + chunk]
+        pairs = align([Word(_norm(w.text), w.start, w.end) for w in b],
+                      [Word(_norm(w.text), w.start, w.end) for w in h])
+        out.extend((b[i], h[j]) for i, j in pairs)
+        lo += chunk
+    return out
 
 
-def _best_label_mapping(base: list[W], hyp: list[W]) -> dict[int, int]:
+def _best_label_mapping(pairs: list[tuple[W, W]]) -> dict[int, int]:
+    """Baseline label -> handoff label maximizing the words that agree
+    (exhaustive for up to 7 labels, greedy beyond)."""
     from collections import Counter
+    from itertools import permutations
 
-    votes: Counter[tuple[int, int]] = Counter()
-    bi = {round((w.start + w.end) / 2, 1): w for w in base}
-    for w in hyp:
-        b = bi.get(round((w.start + w.end) / 2, 1))
-        if b is not None and b.speaker is not None and w.speaker is not None and _norm(b.text) == _norm(w.text):
-            votes[(b.speaker, w.speaker)] += 1
+    votes: Counter[tuple[int, int]] = Counter(
+        (b.speaker, h.speaker) for b, h in pairs if b.speaker is not None and h.speaker is not None)
+    bl = sorted({b for b, _ in votes})
+    hl = sorted({h for _, h in votes})
+    if not bl:
+        return {}
+    if len(bl) <= 7 and len(hl) <= 7:
+        best: tuple[int, dict[int, int]] = (-1, {})
+        pad = hl + [None] * max(0, len(bl) - len(hl))  # type: ignore[list-item]
+        for perm in permutations(pad, len(bl)):
+            m = {b: h for b, h in zip(bl, perm) if h is not None}
+            score = sum(votes[(b, h)] for b, h in m.items())
+            if score > best[0]:
+                best = (score, m)
+        return best[1]
     mapping: dict[int, int] = {}
     used: set[int] = set()
     for (bs, hs), _ in votes.most_common():
@@ -320,16 +347,105 @@ def _best_label_mapping(base: list[W], hyp: list[W]) -> dict[int, int]:
     return mapping
 
 
-def _expected_handoffs(audio_seconds: float, cfg: SageMakerConfig) -> int:
-    """Lower bound on handoffs for a real-time run (each stream opens its
-    successor at ``max_stream_duration - window`` of age)."""
-    # Stream k opens its successor at age ``open_at`` and must have handed
-    # off by age ``max_stream_duration``; allow 10 s of slack for the forced cut.
-    open_at = cfg.max_stream_duration - cfg.effective_handoff_window
+def _consistency(pairs: list[tuple[W, W]], mapping: dict[int, int], lo: float = -1e9,
+                 hi: float = 1e9) -> tuple[int, int]:
+    agree = total = 0
+    for b, h in pairs:
+        if b.speaker is None or h.speaker is None or not lo <= (h.start + h.end) / 2 < hi:
+            continue
+        total += 1
+        agree += int(mapping.get(b.speaker) == h.speaker)
+    return agree, total
+
+
+def _speakers(words: list[W], min_words: int = 5) -> dict[int, int]:
+    from collections import Counter
+
+    c = Counter(w.speaker for w in words if w.speaker is not None)
+    return {k: v for k, v in sorted(c.items()) if v >= min_words}
+
+
+def _shape_problems(run: Run, api: str, base: Run | None) -> list[str]:
+    """Differences between what the application got and what one stream sends."""
+    problems: list[str] = []
+    msgs = run.msgs
+    types = [m.get("type") for m in msgs]
+    ids: set[str] = set()
+    for m in msgs:
+        if m.get("type") == "Results":
+            rid = (m.get("metadata") or {}).get("request_id")
+            if rid:
+                ids.add(rid)
+        if m.get("request_id"):
+            ids.add(m["request_id"])
+    if len(ids) > 1:
+        problems.append(f"{len(ids)} request ids: {sorted(ids)}")
+    if api == "listen-v1":
+        n_meta = types.count("Metadata")
+        if n_meta > 1 or (n_meta == 1 and types[-1] != "Metadata"):
+            problems.append(f"Metadata appears {n_meta} time(s), last message is {types[-1] if types else None}")
+        final_end = 0.0
+        interim_back = final_back = 0
+        for m in msgs:
+            if m.get("type") != "Results":
+                continue
+            if m["start"] < final_end - 1e-3:
+                if m.get("is_final"):
+                    final_back += 1
+                else:
+                    interim_back += 1
+            if m.get("is_final"):
+                final_end = max(final_end, m["start"] + m["duration"])
+        if final_back:
+            problems.append(f"{final_back} final Results start before the previous final ended")
+        if interim_back:
+            problems.append(f"{interim_back} interim Results start before the last final ended")
+        for t, key in (("UtteranceEnd", "last_word_end"), ("SpeechStarted", "timestamp")):
+            vals = [m.get(key, 0.0) for m in msgs if m.get("type") == t]
+            back = sum(1 for a, b in zip(vals, vals[1:]) if b < a - 1e-3)
+            if back:
+                problems.append(f"{t} {key} goes backwards {back} time(s)")
+    else:
+        if types.count("Connected") != 1 or (types and types[0] != "Connected"):
+            problems.append(f"Connected appears {types.count('Connected')} time(s); first message {types[:1]}")
+        seqs = [m["sequence_id"] for m in msgs if "sequence_id" in m]
+        if seqs and seqs != list(range(seqs[0], seqs[0] + len(seqs))):
+            bad = sum(1 for a, b in zip(seqs, seqs[1:]) if b != a + 1)
+            problems.append(f"sequence_id not contiguous at {bad} place(s)")
+        idx = [m["turn_index"] for m in msgs if m.get("type") == "TurnInfo"]
+        if any(b < a for a, b in zip(idx, idx[1:])):
+            problems.append("turn_index goes backwards")
+        if idx and sorted(set(idx)) != list(range(min(idx), min(idx) + len(set(idx)))):
+            problems.append("turn_index skips values")
+        starts = [m["turn_index"] for m in msgs if m.get("type") == "TurnInfo" and m.get("event") == "StartOfTurn"]
+        if len(starts) != len(set(starts)):
+            problems.append("a turn has two StartOfTurn events")
+        wins = [m.get("audio_window_end", 0.0) for m in msgs if m.get("type") == "TurnInfo"]
+        if any(b < a - 1e-3 for a, b in zip(wins, wins[1:])):
+            problems.append("audio_window_end goes backwards")
+    if base is not None:
+        extra = {t for t in types if t} - {m.get("type") for m in base.msgs}
+        if extra:
+            problems.append(f"message types the single stream did not send: {sorted(extra)}")
+    return problems
+
+
+HANDOFF_RE = re.compile(r"handoff #(\d+): (agreed|forced) after ([\d.]+)s of overlap, agreement ([\d.]+)s/([\d.]+)s")
+
+
+def _expected_handoffs(audio_seconds: float, cfg: SageMakerConfig) -> tuple[int, int]:
+    """Bounds on the handoff count for a real-time run.
+
+    Stream k is created when stream k-1 is ``handoff_open_at`` old, so it is
+    created at about ``k * open_at``. Its handoff is done by
+    ``k * open_at + handoff_max_overlap`` (plus connect time and the pending
+    check: 10 s of slack), and not before ``k * open_at + handoff_agreement``.
+    """
+    open_at = cfg.handoff_open_at
     slack = 10.0
-    if audio_seconds < cfg.max_stream_duration + slack:
-        return 0
-    return 1 + int((audio_seconds - cfg.max_stream_duration - slack) // open_at)
+    lo = max(0, int((audio_seconds - cfg.handoff_max_overlap - slack) // open_at))
+    hi = max(0, int((audio_seconds - cfg.handoff_agreement) // open_at))
+    return lo, hi
 
 
 def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list[str], reference: str | None,
@@ -337,9 +453,15 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     print("=" * 78)
     handoff_lines = [line for line in logs if line.startswith("handoff #")]
     anchors = [float(m.group(1)) for line in handoff_lines for m in [re.search(r"anchor=([\d.]+)s", line)] if m]
-    print(f"handoffs: {len(handoff_lines)}")
+    parsed = [m.groups() for line in handoff_lines for m in [HANDOFF_RE.match(line)] if m]
+    print(f"handoffs: {len(handoff_lines)} (open at stream age {cfg.handoff_open_at:.0f}s, agreement "
+          f"{cfg.handoff_agreement:.0f}s, max overlap {cfg.handoff_max_overlap:.0f}s)")
     for line in handoff_lines:
         print("  " + line)
+    if parsed:
+        print("  #   kind    overlap  agreement  anchor")
+        for (n, kind, overlap, agreement, _), t in zip(parsed, anchors):
+            print(f"  {n:<3} {kind:<7} {float(overlap):6.1f}s  {float(agreement):7.1f}s  {t:9.3f}s")
     notes = [line for line in logs if any(k in line for k in ("abandoning", "timed out", "disabled", "unexpectedly",
                                                                 "failed", "did not finish"))]
     for line in notes:
@@ -351,21 +473,31 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     checks: list[tuple[str, bool, str]] = []
     warns: list[str] = []
 
-    want = _expected_handoffs(audio_seconds, cfg)
-    checks.append(("handoff count", len(handoff_lines) >= want, f"{len(handoff_lines)} (expected >= {want})"))
+    lo, hi = _expected_handoffs(audio_seconds, cfg)
+    checks.append(("handoff count", lo <= len(handoff_lines) <= max(hi, lo),
+                   f"{len(handoff_lines)} (expected {lo}..{max(hi, lo)})"))
+    n_forced = sum(1 for p in parsed if p[1] == "forced")
+    print(f"agreed: {len(parsed) - n_forced}, forced: {n_forced}")
+    if n_forced:
+        warns.append(f"{n_forced} of {len(parsed)} handoffs were forced (streams did not agree in time)")
     checks.append(("no session errors", not handoff.errors, "; ".join(handoff.errors) or "none"))
 
     back = sum(1 for a, b in zip(handoff.words, handoff.words[1:]) if b.start < a.start - 1e-6)
     seg_back = sum(1 for a, b in zip(handoff.final_starts, handoff.final_starts[1:]) if b[0] < a[1] - 1e-3)
     checks.append(("timestamps monotonic", back + seg_back == 0,
                    f"{back} word start regressions, {seg_back} final segments before previous end"))
+    shape = _shape_problems(handoff, args.api, base)
+    checks.append(("looks like a single stream to the application", not shape, "; ".join(shape) or "no differences"))
+    if base is not None:
+        base_shape = _shape_problems(base, args.api, None)
+        if base_shape:
+            warns.append(f"the single-stream baseline itself shows: {'; '.join(base_shape)}")
     if args.api == "listen-v2":
-        tb = sum(1 for a, b in zip(handoff.turn_indices, handoff.turn_indices[1:]) if b < a)
         ends = [t for t, _ in handoff.turns]
         dup = len(ends) - len(set(ends))
         gaps = sum(1 for a, b in zip(ends, ends[1:]) if b != a + 1)
-        checks.append(("turn_index monotonic, one EndOfTurn per turn", tb + dup + gaps == 0,
-                       f"{tb} regressions, {dup} duplicate EndOfTurn, {gaps} skipped indices; {len(ends)} turns"
+        checks.append(("one EndOfTurn per turn, no skipped turn", dup + gaps == 0,
+                       f"{dup} duplicate EndOfTurn, {gaps} skipped indices; {len(ends)} turns"
                        + (f" (baseline {len(base.turns)})" if base else "")))
 
     if base is not None:
@@ -376,13 +508,21 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         ok = wer is not None and (wer <= args.max_wer_vs_baseline or bool(base.errors))
         checks.append(("WER vs single-stream baseline", ok,
                        f"{wer:.4f} (limit {args.max_wer_vs_baseline})" if wer is not None else "n/a"))
+        near = lambda w: any(abs((w.start + w.end) / 2 - t) < 5.0 for t in anchors)  # noqa: E731
+        e_near, n_near = _wer_words([w for w in base.words if near(w)], [w for w in handoff.words if near(w)])
+        e_far, n_far = _wer_words([w for w in base.words if not near(w)], [w for w in handoff.words if not near(w)])
+        print(f"word errors vs baseline: within +-5 s of anchors {e_near}/{n_near}"
+              f" ({e_near / n_near if n_near else 0:.4f}); elsewhere {e_far}/{n_far}"
+              f" ({e_far / n_far if n_far else 0:.4f})")
     if reference:
         for run in [handoff] + ([base] if base else []):
             wer = compute_wer(reference, run.transcript)
             print(f"WER {run.label} vs reference: {wer:.4f}" if wer is not None else f"WER {run.label}: n/a")
 
-    mapping = _best_label_mapping(base.words, handoff.words) if (base and args.diarize) else {}
+    pairs = _aligned(base.words, handoff.words) if (base and args.diarize) else []
+    mapping = _best_label_mapping(pairs)
     dup_total = 0
+    flips: list[str] = []
     for i, t in enumerate(anchors, 1):
         print(f"-- anchor {i} at {t:.3f}s")
         fmt_w = lambda ws: " ".join(  # noqa: E731
@@ -405,18 +545,46 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                   f"{[w.text for w in missing] or 'none'}; repeated words: {dups or 'none'}")
             if missing:
                 warns.append(f"anchor {t:.2f}s: baseline has {len(missing)} word(s) inside the handoff gap")
-        if args.diarize and base is not None:
-            a1, n1 = _speaker_agreement(base.words, handoff.words, t - 20, t, mapping)
-            a2, n2 = _speaker_agreement(base.words, handoff.words, t, t + 20, mapping)
-            print(f"   speaker agreement with baseline (one fixed label mapping): before {a1}/{n1}, after {a2}/{n2}")
-            if n1 and n2 and a2 / n2 < a1 / n1 - 0.2:
-                warns.append(f"anchor {t:.2f}s: speaker agreement drops from {a1}/{n1} to {a2}/{n2}")
+        if pairs:
+            a1, n1 = _consistency(pairs, mapping, t - 20, t)
+            a2, n2 = _consistency(pairs, mapping, t, t + 20)
+            print(f"   speaker consistency with baseline (global mapping): 20 s before {a1}/{n1}, "
+                  f"20 s after {a2}/{n2}")
+            # Label flip: the aligned words just before and just after the cut
+            # belong to the same baseline speaker but get different labels.
+            pb = [p for p in pairs if (p[1].start + p[1].end) / 2 < t][-1:]
+            pa = [p for p in pairs if (p[1].start + p[1].end) / 2 >= t][:1]
+            if pb and pa and pb[0][0].speaker == pa[0][0].speaker and pb[0][1].speaker != pa[0][1].speaker:
+                flips.append(f"{t:.2f}s ({pb[0][1].text}=s{pb[0][1].speaker} -> {pa[0][1].text}=s{pa[0][1].speaker},"
+                             f" baseline s{pb[0][0].speaker} for both)")
+            elif pb and pa:
+                print(f"   cutover words: '{pb[0][1].text}' s{pb[0][1].speaker} | '{pa[0][1].text}' "
+                      f"s{pa[0][1].speaker} (baseline s{pb[0][0].speaker} | s{pa[0][0].speaker})")
     checks.append(("no repeated words across anchors", dup_total == 0, f"{dup_total} repeats"))
     if args.diarize:
         maps = [line.split("speaker_map=")[1] for line in handoff_lines if "speaker_map=" in line]
         print(f"speaker maps per handoff (new stream label -> session label): {maps}")
+        hs = _speakers(handoff.words)
+        detail = f"handoff {hs}"
+        ok = len(hs) >= 2
         if base is not None:
-            print(f"baseline -> handoff label mapping used for agreement: {mapping}")
+            bs = _speakers(base.words)
+            detail += f", baseline {bs} (label: words, labels with >= 5 words)"
+            ok = ok and len(bs) >= 2
+        checks.append(("diarization exercised (2+ speakers in each run)", ok, detail))
+        if pairs:
+            agree, total = _consistency(pairs, mapping)
+            share = agree / total if total else 0.0
+            print(f"baseline -> handoff label mapping (best global): {mapping}")
+            bounds = [0.0] + anchors + [audio_seconds + 1]
+            segs = []
+            for a, b in zip(bounds, bounds[1:]):
+                sa, sn = _consistency(pairs, mapping, a, b)
+                segs.append(f"{a:.0f}-{b:.0f}s {sa}/{sn}")
+            print("speaker consistency per stream segment: " + ", ".join(segs))
+            checks.append(("speaker consistency vs baseline", share >= args.min_speaker_consistency,
+                           f"{agree}/{total} = {share:.4f} of aligned words (limit {args.min_speaker_consistency})"))
+            checks.append(("no speaker label flip at a cutover", not flips, "; ".join(flips) or "none"))
     if handoff.metadata:
         md = handoff.metadata[-1]
         print(f"session Metadata: duration={md.get('duration')} request_id={md.get('request_id')} "
@@ -436,8 +604,8 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     for w in warns:
         print(f"WARN  {w}")
     passed = all(ok for _, ok, _ in checks)
-    print(f"RESULT: {'PASS' if passed else 'FAIL'} ({len(handoff_lines)} handoffs, {audio_seconds:.0f}s audio, "
-          f"api={args.api}, model={args.model}, diarize={args.diarize})")
+    print(f"RESULT: {'PASS' if passed else 'FAIL'} ({len(handoff_lines)} handoffs, {n_forced} forced, "
+          f"{audio_seconds:.0f}s audio, api={args.api}, model={args.model}, diarize={args.diarize})")
     return 0 if passed else 1
 
 
@@ -454,8 +622,8 @@ async def _amain(args: argparse.Namespace) -> int:
         endpoint_name=endpoint,
         region=args.region,
         max_stream_duration=args.max_stream_duration,
-        handoff_window=args.window,
-        handoff_overlap=args.overlap,
+        handoff_agreement=args.agreement,
+        handoff_max_overlap=args.max_overlap,
         handoff_preroll=args.preroll,
     )
     base_cfg = SageMakerConfig(endpoint_name=endpoint, region=args.region, stream_handoff=False)
@@ -471,7 +639,8 @@ async def _amain(args: argparse.Namespace) -> int:
     base = None if args.no_baseline else Run("baseline")
     print(f"streaming {len(pcm) / (2 * channels * sample_rate):.1f}s of audio ({sample_rate} Hz, {channels} ch) "
           f"at {args.speed}x; api={args.api} model={args.model} diarize={args.diarize} "
-          f"max_stream_duration={args.max_stream_duration}s target={'cloud' if args.cloud else endpoint}")
+          f"max_stream_duration={args.max_stream_duration}s agreement={args.agreement}s "
+          f"max_overlap={args.max_overlap}s target={'cloud' if args.cloud else endpoint}")
     start_at = time.monotonic() + 3.0
     tasks = [_stream(client, factory, "handoff", handoff, args, pcm, header, (sample_rate, channels), start_at)]
     if base is not None:
@@ -540,9 +709,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model", default="nova-3")
     p.add_argument("--language", default="en")
     p.add_argument("--diarize", action="store_true")
-    p.add_argument("--max-stream-duration", type=float, default=60.0)
-    p.add_argument("--window", type=float, default=None)
-    p.add_argument("--overlap", type=float, default=10.0)
+    p.add_argument("--max-stream-duration", type=float, default=90.0,
+                   help="stream age by which a handoff is done (test-sized; the library default is 1500)")
+    p.add_argument("--agreement", type=float, default=15.0,
+                   help="seconds the streams must agree before the cut (handoff_agreement)")
+    p.add_argument("--max-overlap", type=float, default=40.0,
+                   help="seconds of overlap after which the cut is forced (handoff_max_overlap)")
+    p.add_argument("--min-speaker-consistency", type=float, default=0.9,
+                   help="with --diarize: minimum share of aligned words whose labels match the baseline")
     p.add_argument("--preroll", type=float, default=5.0)
     p.add_argument("--speed", type=float, default=1.0, help="pacing multiplier (1.0 = real time)")
     p.add_argument("--send-wav", action="store_true", help="send the WAV header instead of raw parameters")
