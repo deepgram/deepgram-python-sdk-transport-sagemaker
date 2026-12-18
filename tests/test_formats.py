@@ -27,6 +27,7 @@ from deepgram_sagemaker.handoff.formats import (
     RawOpusParser,
     parser_for,
 )
+from deepgram_sagemaker.handoff.formats.base import GRID_SLACK, on_frame_grid
 from deepgram_sagemaker.handoff.formats.ogg import ogg_crc, page_length
 
 from .fakes import FakeClock
@@ -46,6 +47,9 @@ ENCODINGS = {
     "mka-vorbis": ["-c:a", "libvorbis", "-f", "matroska"],
 }
 DURATION = 12.0
+# Fixtures with cut points on the engine's 10 ms frame grid near 6 s. The
+# others (Speex pages, WebM clusters every ~5 s) fall back to any cut point.
+ON_GRID = {"mp3", "aac", "ogg-opus", "ogg-vorbis", "ogg-flac", "flac"}
 
 
 @pytest.fixture(scope="module")
@@ -94,7 +98,9 @@ def test_parser_tracks_time_and_cut_decodes(name: str, fixtures: dict[str, bytes
     assert p.reason is None and p.ready
     assert p.seconds == pytest.approx(DURATION, abs=0.15)
     cut = p.cut(0, 6.0)
-    assert cut is not None and 0 < cut.time <= 6.0 + 1e-6
+    assert cut is not None and 0 < cut.time <= 6.0 + GRID_SLACK
+    if name in ON_GRID:
+        assert on_frame_grid(cut.shift), cut
     fw = p.forwarder(cut)
     out = bytearray(p.header())
     rnd = random.Random(2)
@@ -189,6 +195,19 @@ def test_amr_raw_wideband() -> None:
     assert reason is None and p is not None
     _feed(p, frame * 100)
     assert p.seconds == pytest.approx(2.0) and p.header() == b""
+
+
+@pytest.mark.parametrize("rate, grid_frames", [(16000, 160), (8000, 80), (48000, 480), (22050, 441)])
+def test_raw_cut_is_on_the_frame_grid(rate: int, grid_frames: int) -> None:
+    p, reason = parser_for({"encoding": "linear16", "sample_rate": str(rate)})
+    assert p is not None and reason is None
+    p.feed(bytes(2 * rate * 3))
+    cut = p.cut(0, 1.2345)
+    assert cut is not None and on_frame_grid(cut.shift) and cut.offset == 2 * cut.time * rate
+    assert (cut.offset // 2) % grid_frames == 0 and 1.2345 - 0.02 < cut.time <= 1.2345
+    # Moved forward to the grid when the earliest allowed byte is past it.
+    cut = p.cut(2 * 20001, 1.0)
+    assert cut is not None and (cut.offset // 2) % grid_frames == 0 and cut.offset >= 2 * 20001
 
 
 def test_g729_fixed_frames() -> None:

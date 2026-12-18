@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 
 from ..audio import AudioFormat, parse_wav_header, with_raw_format
-from .base import AudioParser, Cut
+from .base import GRID, AudioParser, Cut
 
 
 class FixedRateParser(AudioParser):
@@ -29,15 +29,26 @@ class FixedRateParser(AudioParser):
         self.end += len(data)
         self.seconds = max(0, self.end - self.data_offset) // self.frame_bytes * self.frame_seconds
 
+    @property
+    def grid_frames(self) -> int:
+        """Frames per step of the engine's frame grid (see ``base.GRID``)."""
+        rate = round(1 / self.frame_seconds)
+        if abs(rate * self.frame_seconds - 1) > 1e-9:
+            return 1
+        return rate // math.gcd(rate, round(1 / GRID))
+
     def _offset_at(self, time: float) -> int:
         frames = max(0, math.ceil(time / self.frame_seconds - 1e-6))
         return self.data_offset + frames * self.frame_bytes
 
     def cut(self, min_offset: int, at_time: float) -> Cut | None:
-        floor_at = self.data_offset + max(0, int(at_time / self.frame_seconds + 1e-6)) * self.frame_bytes
+        """The grid point at or before ``at_time``, moved forward by whole
+        grid steps if it is before ``min_offset``."""
+        step = self.grid_frames * self.frame_bytes
+        floor_at = self.data_offset + max(0, int(at_time / self.frame_seconds + 1e-6)) // self.grid_frames * step
         offset = max(min_offset, self.data_offset, floor_at)
         rel = offset - self.data_offset
-        offset = self.data_offset + -(-rel // self.frame_bytes) * self.frame_bytes  # round up to a frame
+        offset = self.data_offset + -(-rel // step) * step  # round up to a grid point
         if offset > self.end:
             return None
         time = (offset - self.data_offset) // self.frame_bytes * self.frame_seconds

@@ -215,6 +215,15 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   | WebM/Matroska, one audio track | EBML header, Info (without Duration) and Tracks, then Clusters with timecodes relative to the cut |
   | raw Opus (`encoding=opus`, not Ogg) | at a packet; each message must carry exactly one packet |
 
+  The next stream starts on a 10 ms boundary of the session's audio where
+  the format allows it, because the engine analyses audio in 10 ms frames
+  counted from the start of each stream; off that grid, a stream started
+  mid-session transcribed about twice as many words differently in live
+  tests. Raw audio and WAV can always be cut on the grid; MP3, AAC, FLAC and
+  Ogg have a grid point every 0.02-1.3 s at 16 and 48 kHz. Speex in Ogg and
+  WebM/Matroska (cut at Clusters, about every 5 s) usually have none near
+  the pre-roll start, and are then cut at the nearest boundary.
+
   Containers are detected from the first bytes and keep the application's
   query string. Raw `speex` (its packets carry no length), MP4/M4A, AIFF,
   chained or multiplexed Ogg, and `multichannel=true` turn the handoff off
