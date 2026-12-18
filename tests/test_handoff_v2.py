@@ -97,7 +97,7 @@ class TestFluxHandoff:
         assert len(words) == len(set((w, i) for i, w in enumerate(words)))
         assert words[-1] == s.script[-1].text
 
-    async def test_forced_cut_inside_one_long_turn_continues_the_turn(self, caplog):
+    async def test_cut_inside_one_long_turn_continues_the_turn(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
 
         class LongTurns(FakeV2Engine):
@@ -106,7 +106,8 @@ class TestFluxHandoff:
         s = Session(100, make_script(100, seed=2), qs=QS, engine_cls=LongTurns, path="v2/listen")
         await s.run()
         assert s.ht.handoff_count >= 1
-        assert any("forced inside a turn" in r.getMessage() for r in caplog.records)
+        assert any("inside a turn" in r.getMessage() for r in caplog.records)
+        assert_turns_continuous(s)
         turns = _turns(s)
         assert {m["turn_index"] for m in turns} == {0}
         ends = [m for m in turns if m["event"] == "EndOfTurn"]

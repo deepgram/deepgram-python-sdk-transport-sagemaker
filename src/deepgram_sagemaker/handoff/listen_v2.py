@@ -20,11 +20,19 @@ Flux reports speech as numbered turns (``TurnInfo`` messages with
   windows and word times are shifted onto the session timeline, and
   ``sequence_id`` keeps counting up. B's ``Connected`` message is hidden.
 
+Turns can be long (tens of seconds without a pause), so agreement also
+counts the words of turns still in progress, up to ``STABLE_SECONDS`` behind
+both streams' latest audio window. Once the streams have agreed while A is
+inside a turn, the cut is made inside it, at the end of an A word that B
+has too: the session turn keeps A's words up to that point and takes B's
+words after it. Every later message of that B turn is rewritten the same
+way (A's words, then B's), so its ``Update`` and ``EndOfTurn`` carry the
+whole session turn, and its ``StartOfTurn`` becomes an ``Update``.
+
 If the streams have not agreed after ``handoff_max_overlap`` seconds, the
 next turn boundary is accepted on time alone; if A is still inside one turn
-10 seconds later, or A ends while B is open, B takes over at once and B's
-turn in progress continues A's open turn (its ``StartOfTurn`` becomes an
-``Update``).
+10 seconds later, or A ends while B is open, the cut is made inside the turn
+at A's last word, in the same way.
 """
 
 from __future__ import annotations
@@ -33,7 +41,6 @@ from typing import Any
 
 from ..transport import logger
 from .strategy import CutoverInfo, HandoffHost, HandoffStrategy, Mode, Role, StreamInfo, dumps, parse, r6
-from .words import MATCH_TOLERANCE as WORD_TOLERANCE
 from .words import AgreementTracker, Word, normalize
 
 PENDING_TIMEOUT = 4.0  # seconds of wall clock A's messages may be held
@@ -41,12 +48,19 @@ MATCH_TOLERANCE = 0.4  # seconds between A's and B's last word of a turn
 HARD_CUT_AFTER = 10.0  # seconds past the deadline before cutting inside a turn
 EDGE_SECONDS = 0.3
 HISTORY_SECONDS = 180.0
+# Words of a turn in progress count for agreement only this far behind the
+# stream's latest audio window: the last words of a turn can still change.
+STABLE_SECONDS = 1.5
+# Seconds of agreement inside a turn before cutting there instead of waiting
+# for the turn to end.
+IN_TURN_WAIT = 4.0
 
 _WAIT, _REJECT, _CONFIRM = "wait", "reject", "confirm"
 
 
 class _Turn:
-    __slots__ = ("msgs", "started", "ended", "words", "first_start", "last_end", "last_text", "window_start")
+    __slots__ = ("msgs", "started", "ended", "words", "raw", "first_start", "last_end", "last_text",
+                 "window_start")
 
     def __init__(self) -> None:
         self.window_start: float | None = None
@@ -54,6 +68,7 @@ class _Turn:
         self.started = False
         self.ended = False
         self.words: list[tuple[str, float, float]] = []
+        self.raw: list[dict[str, Any]] = []
         self.first_start: float | None = None
         self.last_end: float | None = None
         self.last_text = ""
@@ -74,6 +89,7 @@ class ListenV2Strategy(HandoffStrategy):
         self.recent: list[Word] = []  # words of A's completed turns, session time
         self.a_turn_start = 0.0  # session time A's open turn began
         self.a_window_end = 0.0  # latest audio_window_end emitted
+        self.a_open: list[dict[str, Any]] = []  # words of A's open turn, as last emitted
         self._reset_handoff()
 
     def _reset_handoff(self) -> None:
@@ -85,6 +101,7 @@ class ListenV2Strategy(HandoffStrategy):
         self.pending_since = 0.0
         self.tracker: AgreementTracker | None = None
         self.b_window_end = 0.0
+        self.agreed_in_turn_since: float | None = None
 
     # ------------------------------------------------------------------
     # Stream lifecycle
@@ -118,7 +135,10 @@ class ListenV2Strategy(HandoffStrategy):
         self.pending = None
         for msg in held:
             self._emit_primary(old, msg)
-        self._cut(self.a_last_end, "primary stream ended", continue_turn=self.a_in_turn)
+        if self.a_in_turn:
+            self._cut_inside(None, "primary stream ended", force=True)
+        else:
+            self._cut(self.a_last_end, "primary stream ended")
 
     # ------------------------------------------------------------------
     # Messages
@@ -168,6 +188,7 @@ class ListenV2Strategy(HandoffStrategy):
                 if words:
                     turn.started = True
                     turn.words = words
+                    turn.raw = [w for w in msg.get("words") or [] if isinstance(w, dict)]
                     turn.first_start = words[0][1]
                     turn.last_end = words[-1][2]
                     turn.last_text = words[-1][0]
@@ -205,8 +226,14 @@ class ListenV2Strategy(HandoffStrategy):
                     used = max(turn_map.values(), default=base)
                     turn_map[idx] = max(base, used) + 1
                 msg["turn_index"] = turn_map[idx]
-                if msg.get("event") == "StartOfTurn" and idx in stream.state.get("continued", ()):
-                    msg["event"] = "Update"  # continues a turn the application already saw start
+                merge = stream.state.get("merge", {}).get(idx)
+                if merge is not None:
+                    _merge(msg, *merge)
+                    if msg.get("event") == "StartOfTurn":
+                        msg["event"] = "Update"  # continues a turn the application already saw start
+            end = msg.get("audio_window_end")
+            if isinstance(end, (int, float)) and end < self.a_window_end:
+                msg["audio_window_end"] = self.a_window_end  # B lags A by a few frames at the cut
         if msg.get("type") == "TurnInfo":
             event = msg.get("event")
             if isinstance(msg.get("audio_window_end"), (int, float)):
@@ -219,6 +246,10 @@ class ListenV2Strategy(HandoffStrategy):
                 if isinstance(idx, int):
                     self.a_turn = idx if self.a_turn is None else max(self.a_turn, idx)
                 self.a_in_turn = event != "EndOfTurn"
+            if event == "EndOfTurn":
+                self.a_open = []
+            elif event == "StartOfTurn" or _words(msg):
+                self.a_open = [w for w in msg.get("words") or [] if isinstance(w, dict)]
             if event == "EndOfTurn":
                 words = _words(msg)
                 if words:
@@ -239,24 +270,22 @@ class ListenV2Strategy(HandoffStrategy):
     # Anchor search
 
     def _coverage(self) -> float:
-        """Audio both streams have settled: up to the start of a turn still in
-        progress, else up to the latest audio window."""
-        a_cov = self.a_turn_start if self.a_in_turn else self.a_window_end
-        b_cov = self.b_window_end
-        for turn in self.b_turns.values():
-            if turn.started and not turn.ended and turn.window_start is not None:
-                b_cov = min(b_cov, turn.window_start)
-        return min(a_cov, b_cov)
+        """Audio both streams have settled: their latest audio windows, less
+        a margin for the last words of a turn in progress."""
+        return min(self.a_window_end, self.b_window_end) - STABLE_SECONDS
+
+    def _a_words(self) -> list[Word]:
+        return self.recent + [Word(t, st, en) for t, st, en in _words({"words": self.a_open})]
 
     def _b_words(self) -> list[Word]:
-        return [Word(t, s, e) for _i, turn in sorted(self.b_turns.items()) if turn.ended for t, s, e in turn.words]
+        return [Word(t, s, e) for _i, turn in sorted(self.b_turns.items()) for t, s, e in turn.words]
 
     def _update_agreement(self, end: float | None = None) -> None:
         if self.tracker is None:
             return
         if end is None:
-            end = self._coverage() - WORD_TOLERANCE
-        self.tracker.update(self.recent, self._b_words(), end)
+            end = self._coverage()
+        self.tracker.update(self._a_words(), self._b_words(), end)
 
     def _agreed(self) -> bool:
         return self.tracker is not None and self.tracker.seconds >= self.host.agreement
@@ -277,13 +306,15 @@ class ListenV2Strategy(HandoffStrategy):
                     if msg.get("type") == "TurnInfo" and msg.get("event") == "EndOfTurn":
                         self._consider()
                 if self.pending is None:
+                    if self._inside_due() and self._cut_inside(None, f"inside a turn ({self.mode.value})"):
+                        return
                     if self.mode is Mode.FORCED:
                         if not self.a_in_turn:
                             self._consider()
                             if self.pending is not None:
                                 continue
                         elif self.forced_since is not None and self.host.now() - self.forced_since > HARD_CUT_AFTER:
-                            self._cut(self.a_last_end, "forced inside a turn", continue_turn=True)
+                            self._cut_inside(None, "forced inside a turn", force=True)
                     return
             verdict = self._check(self.pending)
             if verdict == _CONFIRM:
@@ -328,31 +359,82 @@ class ListenV2Strategy(HandoffStrategy):
                 return _REJECT
         return _CONFIRM
 
-    def _cut(self, anchor: float, reason: str, continue_turn: bool = False) -> None:
+    def _inside_due(self) -> bool:
+        """True once the streams have agreed for ``IN_TURN_WAIT`` seconds
+        while A stays inside a turn: a turn boundary, if one comes soon, is
+        the cleaner cut."""
+        if not (self.a_in_turn and self._agreed()):
+            self.agreed_in_turn_since = None
+            return False
+        now = self.host.now()
+        if self.agreed_in_turn_since is None:
+            self.agreed_in_turn_since = now
+        return now - self.agreed_in_turn_since >= IN_TURN_WAIT
+
+    def _cut_inside(self, _unused: None, reason: str, force: bool = False) -> bool:
+        """Cuts inside A's open turn at the end of an A word: the latest one
+        B has too (same text, end within ``MATCH_TOLERANCE``) and that both
+        streams have settled; with ``force``, A's last word whatever B has.
+        Returns False when there is no such word yet."""
+        if self.new is None or self.a_turn is None:
+            return False
+        a_words = _words({"words": self.a_open})
+        if not a_words:
+            if not force:
+                return False
+            point = self.a_turn_start
+        else:
+            point = None
+            settled = self._coverage()
+            if not force:
+                b_ends = [(t, e) for turn in self.b_turns.values() for t, _s, e in turn.words]
+                for text, _start, end in reversed(a_words):
+                    if end > settled or end < self.new.offset + EDGE_SECONDS:
+                        continue
+                    if any(t == text and abs(e - end) <= MATCH_TOLERANCE for t, e in b_ends):
+                        point = end
+                        break
+                if point is None:
+                    return False
+            else:
+                point = a_words[-1][2]
+        assert point is not None
+        prefix = [dict(w) for w in self.a_open if isinstance(w.get("end"), (int, float)) and w["end"] <= point + 1e-6]
+        self._cut(point, reason, continue_at=(prefix, point, self.a_turn_start))
+        return True
+
+    def _cut(self, anchor: float, reason: str, continue_at: tuple[list[dict[str, Any]], float, float] | None = None
+             ) -> None:
         new = self.new
         assert new is not None
         turn_map: dict[int, int] = new.state.setdefault("turns", {})
         dropped: set[int] = new.state.setdefault("dropped", set())
         emit: list[dict[str, Any]] = []
         dropped_new = 0
-        open_turn = None
-        if continue_turn and self.a_in_turn and self.a_turn is not None:
-            # A is inside a turn: B's latest open turn continues it, whenever it began.
-            open_turns = [i for i, t in self.b_turns.items() if t.started and not t.ended]
-            open_turn = max(open_turns) if open_turns else None
-        if continue_turn and self.a_in_turn and self.a_turn is not None and open_turn is None:
-            # B has not started a turn yet: its next turn continues A's open turn.
-            last = max(self.b_turns, default=None)
-            nxt = 0 if last is None else (last + 1 if self.b_turns[last].ended else last)
-            turn_map[nxt] = self.a_turn
-            new.state.setdefault("continued", set()).add(nxt)
+        cont: int | None = None
+        if continue_at is not None and self.a_turn is not None:
+            # The first B turn with a word after the cut point, or still open,
+            # continues A's open turn; if there is none yet, B's next turn does.
+            point = continue_at[1]
+            for idx, turn in sorted(self.b_turns.items()):
+                if (turn.started and not turn.ended) or any((s + e) / 2 > point for _t, s, e in turn.words):
+                    cont = idx
+                    break
+            if cont is None:
+                last = max(self.b_turns, default=None)
+                cont = 0 if last is None else (last + 1 if self.b_turns[last].ended else last)
+            turn_map[cont] = self.a_turn
+            new.state.setdefault("merge", {})[cont] = continue_at
         for idx, turn in sorted(self.b_turns.items()):
-            if idx == open_turn and self.a_turn is not None:
-                turn_map[idx] = self.a_turn
-                for msg in turn.msgs:
-                    if msg.get("event") == "StartOfTurn":
-                        msg["event"] = "Update"  # the application already saw this turn start
-                emit.extend(turn.msgs)
+            if cont is not None:
+                if idx < cont:
+                    dropped.add(idx)
+                    dropped_new += len(turn.words)
+                elif idx == cont:
+                    if turn.msgs:
+                        emit.append(turn.msgs[-1])  # its latest state; earlier ones are superseded
+                else:
+                    emit.extend(turn.msgs)
                 continue
             before = turn.ended or (turn.first_start is not None and turn.first_start < anchor - 0.05)
             if before:
@@ -363,7 +445,7 @@ class ListenV2Strategy(HandoffStrategy):
                 emit.extend(turn.msgs)
         dropped_old = sum(len(_words(m)) for m in self.held if m.get("event") == "EndOfTurn")
         agreement = self.tracker.seconds if self.tracker is not None else 0.0
-        agreed = self.mode is Mode.STRICT and reason.startswith("end of turn")
+        agreed = self.mode is Mode.STRICT and not reason.startswith(("forced", "primary"))
         old_final, new_final = self.a_window_end, self.b_window_end
         self._reset_handoff()
         self.handoffs += 1
@@ -374,6 +456,20 @@ class ListenV2Strategy(HandoffStrategy):
         for msg in emit:
             self._finish_emit(new, msg, None)
         self.host.cutover(info)
+
+
+def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, window_start: float) -> None:
+    """Rewrites a message of the B turn that continues A's open turn: A's
+    words up to ``point``, then B's words after it."""
+    if msg.get("type") != "TurnInfo":
+        return
+    own = [w for w in msg.get("words") or [] if isinstance(w, dict) and isinstance(w.get("start"), (int, float))
+           and isinstance(w.get("end"), (int, float)) and (w["start"] + w["end"]) / 2 > point]
+    words = [dict(w) for w in prefix] + own
+    msg["words"] = words
+    msg["transcript"] = " ".join(str(w.get("word", "")) for w in words)
+    if isinstance(msg.get("audio_window_start"), (int, float)):
+        msg["audio_window_start"] = min(msg["audio_window_start"], window_start)
 
 
 def _words(msg: dict[str, Any]) -> list[tuple[str, float, float]]:
