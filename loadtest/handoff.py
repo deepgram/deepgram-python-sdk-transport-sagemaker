@@ -63,7 +63,7 @@ import wave
 from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from deepgram import AsyncDeepgramClient
 
@@ -428,6 +428,28 @@ def _wer_words(ref: list[W], hyp: list[W]) -> tuple[int, int]:
     return edit_distance(r, h), len(r)
 
 
+def _split_errors(ref: list[W], hyp: list[W], near: Callable[[W], bool]) -> tuple[int, int, int, int]:
+    """Word differences between two whole transcripts, each counted near an
+    anchor or elsewhere by the time of the words involved: ``(errors near,
+    reference words near, errors elsewhere, reference words elsewhere)``.
+    Aligning the whole transcript first keeps a word whose time moves a few
+    milliseconds across a window edge from counting as two errors."""
+    import difflib
+
+    sm = difflib.SequenceMatcher(a=[_norm(w.text) for w in ref], b=[_norm(w.text) for w in hyp], autojunk=False)
+    e_near = e_far = 0
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            continue
+        words = ref[i1:i2] or hyp[j1:j2]
+        if any(near(w) for w in words):
+            e_near += max(i2 - i1, j2 - j1)
+        else:
+            e_far += max(i2 - i1, j2 - j1)
+    n_near = sum(1 for w in ref if near(w))
+    return e_near, n_near, e_far, len(ref) - n_near
+
+
 def _aligned(base: list[W], hyp: list[W], chunk: float = 60.0) -> list[tuple[W, W]]:
     """Pairs of baseline and handoff words with the same text at about the
     same time, aligned chunk by chunk (the alignment is quadratic)."""
@@ -690,16 +712,14 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
         checks.append(("WER vs single-stream baseline", ok,
                        f"{wer:.4f} (limit {args.max_wer_vs_baseline})" if wer is not None else "n/a"))
         near = lambda w: any(abs((w.start + w.end) / 2 - t) < 5.0 for t in anchors)  # noqa: E731
-        e_near, n_near = _wer_words([w for w in base.words if near(w)], [w for w in handoff.words if near(w)])
-        e_far, n_far = _wer_words([w for w in base.words if not near(w)], [w for w in handoff.words if not near(w)])
+        e_near, n_near, e_far, n_far = _split_errors(base.words, handoff.words, near)
         print(f"word errors handoff  vs baseline: total {e_near + e_far}/{n_near + n_far}; within +-5 s of anchors"
               f" {e_near}/{n_near} ({e_near / n_near if n_near else 0:.4f}); elsewhere {e_far}/{n_far}"
               f" ({e_far / n_far if n_far else 0:.4f})")
         if control is not None:
             if control.errors:
                 warns.append(f"baseline2 run had errors: {'; '.join(control.errors)}")
-            c_near, _ = _wer_words([w for w in base.words if near(w)], [w for w in control.words if near(w)])
-            c_far, _ = _wer_words([w for w in base.words if not near(w)], [w for w in control.words if not near(w)])
+            c_near, _, c_far, _ = _split_errors(base.words, control.words, near)
             cwer = compute_wer(base.transcript, control.transcript)
             print(f"word errors baseline2 vs baseline: total {c_near + c_far}/{n_near + n_far}; within +-5 s of "
                   f"anchors {c_near}/{n_near}; elsewhere {c_far}/{n_far}  (nondeterminism floor)")
