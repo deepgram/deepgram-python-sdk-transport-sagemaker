@@ -228,10 +228,15 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   query string. Raw `speex` (its packets carry no length), MP4/M4A, AIFF,
   chained or multiplexed Ogg, and `multichannel=true` turn the handoff off
   with a warning; the stream then ends at the SageMaker limit as before.
-- For compressed audio, the new stream's timeline can be off by up to one
-  codec frame (decoder priming, the MP3 bit reservoir, Vorbis block overlap;
-  about 20-60 ms). WebM is cut at Cluster starts, so its pre-roll can be
-  longer than `handoff_preroll`. A FLAC stream reaches the new stream one
+- For compressed audio, the new stream's timeline depends on how the
+  decoder treats a stream that starts mid-file. Decoded with ffmpeg, the new
+  stream lines up with the session to the sample for MP3, Ogg Opus, Ogg
+  Vorbis, FLAC and Ogg FLAC, within 1 ms for WebM Opus (millisecond
+  timecodes), and 143 samples (9 ms) late for Ogg Speex. The transport counts
+  the Vorbis packet that a decoder returns no audio for. In live tests word
+  times after a cut matched a single stream to within one 10 ms frame (median
+  0) for raw audio, MP3, AAC, FLAC and Ogg Opus. WebM is cut at Cluster
+  starts, so its pre-roll can be longer than `handoff_preroll`. A FLAC stream reaches the new stream one
   frame late, because a FLAC frame is complete only when the next one starts.
 - Keep `handoff_preroll` short. In live tests the API worked through a 30 s
   pre-roll at about real time, so the new stream lagged by that much and
