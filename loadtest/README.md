@@ -118,3 +118,66 @@ Flag-for-flag with the Java reference. Notable flags:
 - `--transcripts-dir DIR` -- per-connection transcript dump + summary.csv
 - `--write-reference PATH` -- capture model transcripts at concurrency 1
 - `--reference ''` -- explicitly disable WER (smoke runs)
+
+## Stream handoff test
+
+`loadtest/handoff.py` checks the stream handoff end to end. It streams one
+WAV at real-time pace through `AsyncDeepgramClient` twice at once: through the
+handoff transport with test-sized settings (`--max-stream-duration 90
+--agreement 15 --max-overlap 40` by default, so the next stream opens every
+35 s), through a single stream as the baseline, and through a second single
+stream (`baseline2`, skip with `--no-control`) that measures how much two
+identical single streams differ. It reports:
+
+- each handoff: agreed or forced, overlap and agreement seconds, anchor,
+  speaker map, and how far each stream's final results were behind the live
+  audio at the cut (old and new);
+- WER against the baseline (and a `--reference`, if given), overall, within
+  5 s of the anchors, and elsewhere, next to the same numbers for
+  `baseline2`;
+- near each cut, the words where the old and new stream disagree;
+- at each anchor, the words on both sides, repeated words, the gap and
+  baseline words inside it;
+- whether the application saw one stream: one request id, one
+  `Connected`/`Metadata`, monotonic results and event times, interim results
+  never before the last final, contiguous Flux sequence ids and turn indexes;
+- with `--diarize`: speakers found in each run, speaker consistency with the
+  baseline under the best global label mapping (overall and per stream
+  segment, and for `baseline2` as a control), and label flips at cutovers.
+
+`--audio-format` sends the audio as `wav`, or encodes it with ffmpeg
+(`--ffmpeg` names the binary) as `mp3`, `aac`, `ogg-opus`, `ogg-vorbis`,
+`ogg-flac`, `flac`, `webm-opus`, `mka-vorbis` or `raw-opus`. Every run gets
+the same bytes, paced by audio time. `--out` writes every run's words, each
+inner stream's own words, and the log lines as JSON.
+
+`--inject-failure 45:none,130:open` makes the then-primary stream fail like a
+dropped connection at those session seconds, once the condition holds:
+`none` waits until no next stream is open (the transport opens a replacement),
+`open` until one is (it takes over at once), `any` does not wait. For each
+failure the report shows how the session recovered, when the cutover and the
+first final result after the failure came, how late results were next to the
+baseline, and the words lost, extra or substituted against the baseline
+within 15 s (with `baseline2` as the floor).
+
+The last lines are `PASS`/`FAIL` per check and a `RESULT` line; the exit code
+is 0 on PASS.
+
+```bash
+# Nova-3 with diarization. Without --file, a public sample is downloaded and
+# looped to --min-seconds (240 s).
+python -m loadtest.handoff <endpoint> --region us-east-2 --diarize \
+    --max-stream-duration 90 --agreement 15 --max-overlap 40
+
+# MP3 through the same test.
+python -m loadtest.handoff <endpoint> --region us-east-2 --file ./call.wav --audio-format mp3
+
+# A failure with no next stream open, then one while a next stream is open.
+python -m loadtest.handoff <endpoint> --region us-east-2 --inject-failure 45:none,130:open
+
+# Flux STT: v2/listen is selected from the model name.
+python -m loadtest.handoff <flux-endpoint> --region us-east-2 --model flux-general-en
+
+# Same handoff logic against the hosted Deepgram API (needs DEEPGRAM_API_KEY).
+python -m loadtest.handoff --cloud --file ./conversation.wav --diarize
+```

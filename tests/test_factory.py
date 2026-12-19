@@ -329,6 +329,65 @@ class TestSageMakerTransportInit:
         assert transport._stream is None
         assert transport._output_stream is None
 
+    @pytest.mark.asyncio
+    async def test_errors_after_close_are_not_retried(self):
+        """A send cancelled by close() must not reconnect the closed transport."""
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep"), "v1/listen", "")
+        await transport.close()
+
+        assert await transport._handle_retryable_error(asyncio.CancelledError()) is False
+        assert transport._retry_attempt == 0
+
+
+    @pytest.mark.asyncio
+    async def test_cancelled_connect_is_not_retried(self, monkeypatch):
+        """Cancelling the task that connects must cancel it, not retry it."""
+        calls = 0
+
+        async def slow_connect(self):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(1.0)
+
+        monkeypatch.setattr(SageMakerTransport, "_do_connect", slow_connect)
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep", initial_backoff=0.01, max_backoff=0.01),
+                                       "v1/listen", "")
+        task = asyncio.create_task(transport.connect())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert calls == 1 and not transport._connected
+
+    @pytest.mark.asyncio
+    async def test_cancelled_error_from_the_stream_is_still_retried(self):
+        """A CancelledError raised by the client while the caller is not being
+        cancelled (a stream the server cut) stays retryable."""
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep"), "v1/listen", "")
+        assert await transport._handle_retryable_error(asyncio.CancelledError()) is True
+
+
+    @pytest.mark.asyncio
+    async def test_handoff_streams_do_not_reconnect_after_audio_was_consumed(self):
+        """A reconnect after the server acked audio would restart the stream's
+        timeline; for handoff-managed streams the failure surfaces instead."""
+        cfg = SageMakerConfig(endpoint_name="ep")
+        managed = SageMakerTransport(cfg, "v1/listen", "", reconnect_mid_stream=False)
+        plain = SageMakerTransport(cfg, "v1/listen", "")
+        # Before any ack the replay buffer holds all audio: reconnecting is safe.
+        assert await managed._handle_retryable_error(ConnectionError("reset")) is True
+        for t in (managed, plain):
+            t._handle_payload_part_ack(b'{"type":"Results"}', '{"type":"Results"}')
+        assert await managed._handle_retryable_error(ConnectionError("reset")) is False
+        assert await plain._handle_retryable_error(ConnectionError("reset")) is True  # unchanged
+
+    def test_handoff_builds_inner_streams_without_mid_stream_reconnect(self):
+        from deepgram_sagemaker.handoff import HandoffTransport
+
+        ht = HandoffTransport(SageMakerConfig(endpoint_name="ep"), "v1/listen", "encoding=linear16&sample_rate=16000")
+        assert ht._inner_factory("x")._reconnect_mid_stream is False
+
 
 class TestExports:
     """Tests for package-level exports."""

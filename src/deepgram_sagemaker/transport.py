@@ -174,8 +174,8 @@ class SageMakerTransport:
     """SageMaker BiDi streaming transport satisfying the ``AsyncTransport`` protocol.
 
     Connection is established lazily on the first ``send()`` or ``recv()``
-    call, since the transport is constructed synchronously by the SDK's shim
-    layer. The transport internally retries transient AWS errors (throttling,
+    call, since the transport is constructed synchronously by the SDK's
+    transport factory. The transport internally retries transient AWS errors (throttling,
     pool-acquire timeouts, transient connect/timeout failures) with jittered
     exponential backoff, bounded by :attr:`SageMakerConfig.max_retries` and
     :attr:`SageMakerConfig.retry_budget`. Terminal errors (auth, validation)
@@ -198,8 +198,19 @@ class SageMakerTransport:
         config: SageMakerConfig,
         invocation_path: str,
         query_string: str,
+        *,
+        reconnect_mid_stream: bool = True,
+        credentials: Any = "resolve",
     ) -> None:
         self._config = config
+        # False for streams a HandoffTransport manages: after the server has
+        # consumed audio, a reconnect would restart the stream's timeline at
+        # zero under the handoff's offset, so the failure is surfaced instead
+        # and the handoff handles it.
+        self._reconnect_mid_stream = reconnect_mid_stream
+        # The replay buffer still holds every audio byte sent: a reconnect
+        # replays from the start and keeps the stream's timeline.
+        self._replay_complete = True
         self.endpoint_name = config.endpoint_name
         self.region = config.region
         self.invocation_path = invocation_path
@@ -238,7 +249,13 @@ class SageMakerTransport:
         # still pace the next attempt.
         self._retry_not_before = 0.0
 
-        self._setup_credentials()
+        # "resolve" (the default) resolves AWS credentials with boto3 now;
+        # None skips that (already done); frozen credentials are exported as
+        # given (resolved off the event loop by the caller).
+        if credentials == "resolve":
+            self._setup_credentials()
+        elif credentials is not None:
+            _export_credentials(credentials)
 
     def _setup_credentials(self) -> None:
         """Resolve AWS credentials via boto3 (if available) into env vars.
@@ -249,22 +266,9 @@ class SageMakerTransport:
         credential chain (env vars, shared credentials file, IAM role, etc.)
         and write the resolved values back so the resolver can find them.
         """
-        try:
-            import boto3
-        except ImportError:
-            return
-        try:
-            session = boto3.Session(region_name=self.region)
-            creds = session.get_credentials()
-            if creds is None:
-                return
-            frozen = creds.get_frozen_credentials()
-            os.environ["AWS_ACCESS_KEY_ID"] = frozen.access_key
-            os.environ["AWS_SECRET_ACCESS_KEY"] = frozen.secret_key
-            if frozen.token:
-                os.environ["AWS_SESSION_TOKEN"] = frozen.token
-        except Exception as exc:
-            logger.debug("Could not load boto3 credentials: %s", exc)
+        frozen = resolve_credentials(self.region)
+        if frozen is not None:
+            _export_credentials(frozen)
 
     async def _ensure_connected(self) -> None:
         """Lazily establish the SageMaker BiDi stream, with retry/backoff.
@@ -315,6 +319,8 @@ class SageMakerTransport:
                     self._connected = True
                     return
                 except BaseException as exc:  # noqa: BLE001 -- classify below
+                    if self._closed or _cancelling():
+                        raise
                     last_error = exc
                     cls = classify(exc)
                     attempt = self._retry_attempt
@@ -353,6 +359,10 @@ class SageMakerTransport:
 
             # Unreachable -- loop returns or raises.
             del last_error
+
+    async def connect(self) -> None:
+        """Open the stream now instead of on the first ``send``/``recv``."""
+        await self._ensure_connected()
 
     async def _do_connect(self) -> None:
         """Single connect attempt -- invokes the bidi stream and waits for the
@@ -442,6 +452,7 @@ class SageMakerTransport:
         while self._replay_bytes > cap and self._replay:
             dropped = self._replay.popleft()
             self._replay_bytes -= dropped.bytes_len
+            self._replay_complete = False
 
     def _clear_replay(self) -> None:
         self._replay.clear()
@@ -457,6 +468,16 @@ class SageMakerTransport:
         """
         if self._close_sent:
             logger.info("handle error: closeSent=True -> treating as normal close")
+            return False
+        if isinstance(exc, asyncio.CancelledError) and _cancelling():
+            return False  # the caller's task is being cancelled: never swallow that
+        if not self._reconnect_mid_stream and not self._replay_complete:
+            logger.info("handle error: mid-stream failure surfaced to the stream handoff (%s)", _summarize(exc))
+            return False
+        if self._closed:
+            # close() was called (for example while a send was in flight):
+            # never reconnect a transport the caller has closed.
+            logger.info("handle error: transport closed -> not retrying (%s)", _summarize(exc))
             return False
 
         cls = classify(exc)
@@ -628,6 +649,7 @@ class SageMakerTransport:
         )
         if is_close_only:
             return
+        self._replay_complete = False  # the replay buffer is cleared below
         if self._retry_attempt != 0 or self._retry_window_start != 0.0 or self._retry_not_before != 0.0:
             logger.info(
                 "payload ack: data received (%dB) -> resetting retry counters "
@@ -673,6 +695,38 @@ class SageMakerTransport:
         finally:
             await self._close_client()
         logger.info("Closed SageMaker connection: %s", self.endpoint_name)
+
+
+def resolve_credentials(region: str) -> Any:
+    """Frozen AWS credentials from boto3's credential chain, or None. Blocking
+    (it may read files or call an instance metadata service)."""
+    try:
+        import boto3
+    except ImportError:
+        return None
+    try:
+        creds = boto3.Session(region_name=region).get_credentials()
+        return creds.get_frozen_credentials() if creds is not None else None
+    except Exception as exc:
+        logger.debug("Could not load boto3 credentials: %s", exc)
+        return None
+
+
+def _export_credentials(frozen: Any) -> None:
+    """Write credentials where the client's ``EnvironmentCredentialsResolver``
+    reads them. Call it on the event loop thread, not from a worker thread."""
+    os.environ["AWS_ACCESS_KEY_ID"] = frozen.access_key
+    os.environ["AWS_SECRET_ACCESS_KEY"] = frozen.secret_key
+    if frozen.token:
+        os.environ["AWS_SESSION_TOKEN"] = frozen.token
+
+
+def _cancelling() -> bool:
+    """True when the current task has been asked to cancel. The CRT client can
+    also raise ``CancelledError`` for a stream the server cut, which is not a
+    cancellation of the caller and stays retryable."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _summarize(error: BaseException) -> str:
@@ -767,6 +821,14 @@ class SageMakerTransportFactory:
         # Strip leading slash -- SageMaker expects "v1/listen" not "/v1/listen"
         invocation_path = parsed.path.lstrip("/")
         query_string = parsed.query  # already URL-encoded
+
+        if self._config.stream_handoff:
+            from .handoff import HandoffTransport, handoff_unsupported_reason
+
+            reason = handoff_unsupported_reason(invocation_path, query_string)
+            if reason is None:
+                return HandoffTransport(self._config, invocation_path, query_string)
+            logger.debug("stream handoff not used for %s: %s", invocation_path, reason)
 
         return SageMakerTransport(
             config=self._config,
