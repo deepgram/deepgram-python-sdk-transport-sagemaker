@@ -104,6 +104,9 @@ class Run:
     other: dict[str, int] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     msgs: list[dict[str, Any]] = field(default_factory=list)  # every JSON message, in order
+    # (arrival time.monotonic(), audio end) of each final result / EndOfTurn
+    arrivals: list[tuple[float, float]] = field(default_factory=list)
+    t0: float = 0.0  # time.monotonic() when sending started
 
     @property
     def transcript(self) -> str:
@@ -156,6 +159,7 @@ class _Factory:
         # Raw messages of each inner stream of the handoff session, by stream
         # index, before the handoff transport rewrites them.
         self.taps: list[list[dict[str, Any]]] = []
+        self.injections: list[dict[str, Any]] = []  # failures injected with --inject-failure
 
     def __call__(self, url: str, headers: dict) -> Any:
         from urllib.parse import urlparse
@@ -187,10 +191,19 @@ class _Factory:
 
 
 class _Tap:
-    """Records the JSON messages an inner stream returns."""
+    """Records the JSON messages an inner stream returns. ``inject`` makes the
+    stream fail as a dropped connection would: the pending and later
+    ``recv`` and every later ``send`` raise."""
 
     def __init__(self, inner: Any, sink: list[dict[str, Any]]) -> None:
         self.inner, self.sink = inner, sink
+        self.failure: BaseException | None = None
+        self._failed = asyncio.Event()
+        self._pending: asyncio.Future[Any] | None = None
+
+    def inject(self, exc: BaseException) -> None:
+        self.failure = exc
+        self._failed.set()
 
     async def connect(self) -> None:
         connect = getattr(self.inner, "connect", None)
@@ -198,10 +211,25 @@ class _Tap:
             await connect()
 
     async def send(self, data: Any) -> None:
+        if self.failure is not None:
+            raise self.failure
         await self.inner.send(data)
 
     async def recv(self) -> Any:
-        msg = await self.inner.recv()
+        if self.failure is not None:
+            raise self.failure
+        if self._pending is None:
+            self._pending = asyncio.ensure_future(self.inner.recv())
+        waiter = asyncio.ensure_future(self._failed.wait())
+        try:
+            await asyncio.wait({self._pending, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiter.cancel()
+        if not self._pending.done():
+            assert self.failure is not None
+            raise self.failure
+        pending, self._pending = self._pending, None
+        msg = pending.result()
         if isinstance(msg, (str, bytes, bytearray)) and msg and (msg[:1] in ("{", b"{")):
             try:
                 self.sink.append(json.loads(msg))
@@ -210,6 +238,8 @@ class _Tap:
         return msg
 
     async def close(self) -> None:
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
         await self.inner.close()
 
 
@@ -238,9 +268,11 @@ class _LogCapture(logging.Handler):
     def __init__(self) -> None:
         super().__init__(logging.INFO)
         self.lines: list[str] = []
+        self.times: list[float] = []  # time.monotonic() of each line
 
     def emit(self, record: logging.LogRecord) -> None:
         self.lines.append(record.getMessage())
+        self.times.append(time.monotonic())
 
 
 def _collect(run: Run, msg: Any, api: str) -> None:
@@ -251,6 +283,7 @@ def _collect(run: Run, msg: Any, api: str) -> None:
     t = data.get("type")
     run.other[t] = run.other.get(t, 0) + 1
     if t == "Results" and data.get("is_final"):
+        run.arrivals.append((time.monotonic(), data["start"] + data["duration"]))
         alt = data["channel"]["alternatives"][0]
         run.final_starts.append((data["start"], data["start"] + data["duration"]))
         for w in alt.get("words") or []:
@@ -258,6 +291,8 @@ def _collect(run: Run, msg: Any, api: str) -> None:
     elif t == "TurnInfo":
         run.turn_indices.append(data["turn_index"])
         if data.get("event") == "EndOfTurn":
+            if isinstance(data.get("audio_window_end"), (int, float)):
+                run.arrivals.append((time.monotonic(), data["audio_window_end"]))
             run.turns.append((data["turn_index"], data.get("transcript", "")))
             for w in data.get("words") or []:
                 run.words.append(W(w["word"], w.get("start") or 0.0, w.get("end") or 0.0, None))
@@ -297,7 +332,10 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
 
         rtask = asyncio.create_task(reader())
         await asyncio.sleep(max(0.0, start_at - time.monotonic()))
-        t0 = time.monotonic()
+        t0 = run.t0 = time.monotonic()
+        injector = None
+        if mode == "handoff" and args.inject_failure:
+            injector = asyncio.create_task(_inject_failures(factory, args.inject_failure, t0, args.speed))
         # Paced by audio time, not bytes: each message is sent when the audio
         # it carries is due.
         for at, data in audio.messages:
@@ -305,6 +343,8 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
             if delay > 0:
                 await asyncio.sleep(delay)
             await conn.send_media(data)
+        if injector is not None:
+            injector.cancel()
         await conn.send_close_stream()
         try:
             await asyncio.wait_for(rtask, timeout=60)
@@ -314,6 +354,48 @@ async def _stream_inner(client: AsyncDeepgramClient, factory: _Factory, mode: st
             run.errors.append(f"{type(exc).__name__}: {exc}")
         if args.api == "listen-v2":
             _add_open_turn(run)
+
+
+def _parse_injections(spec: str) -> list[tuple[float, str]]:
+    """``45:none,130:open`` -> [(45.0, "none"), (130.0, "open")]."""
+    out = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        at, _, cond = part.partition(":")
+        cond = cond or "any"
+        if cond not in ("any", "none", "open"):
+            raise argparse.ArgumentTypeError(f"bad --inject-failure condition {cond!r} (any, none or open)")
+        out.append((float(at), cond))
+    return sorted(out)
+
+
+async def _inject_failures(factory: _Factory, specs: list[tuple[float, str]], t0: float, speed: float) -> None:
+    """At each session time, once the condition holds (``none``: no next
+    stream open or opening; ``open``: a next stream open), makes the primary
+    inner stream fail like a dropped connection."""
+    for at, cond in specs:
+        await asyncio.sleep(max(0.0, t0 + at / speed - time.monotonic()))
+        while True:
+            ht = factory.handoff
+            if ht is not None and ht._primary is not None and ht._failed is None:
+                open_ = ht._candidate is not None
+                if cond == "any" or (cond == "open" and open_) or (
+                        cond == "none" and not open_ and not ht._connecting):
+                    break
+            await asyncio.sleep(0.05)
+        primary = ht._primary
+        assert primary is not None
+        now = time.monotonic()
+        rec = {"at": round((now - t0) * speed, 2), "wall": now, "asked": at, "cond": cond,
+               "stream": primary.info.index, "next_open": ht._candidate is not None,
+               "audio": round(ht.audio_seconds, 2)}
+        factory.injections.append(rec)
+        logging.getLogger("deepgram_sagemaker").warning(
+            "loadtest: injecting a failure into stream %d at %.2fs (next stream %s)", rec["stream"], rec["at"],
+            "open" if rec["next_open"] else "not open")
+        primary.transport.inject(ConnectionResetError("injected failure"))
 
 
 @dataclass
@@ -707,7 +789,8 @@ def _relabel_bound(pairs: list[tuple[W, W]]) -> tuple[int, int]:
 
 def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list[str], reference: str | None,
             audio_seconds: float, cfg: SageMakerConfig, taps: list[list[dict[str, Any]]] | None = None,
-            control: Run | None = None) -> int:
+            control: Run | None = None, log_times: list[float] | None = None,
+            injections: list[dict[str, Any]] | None = None) -> int:
     print("=" * 78)
     handoff_lines = [line for line in logs if line.startswith("handoff #")]
     anchors = [float(m.group(1)) for line in handoff_lines for m in [re.search(r"anchor=([\d.]+)s", line)] if m]
@@ -735,6 +818,9 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     warns: list[str] = []
 
     lo, hi = _expected_handoffs(audio_seconds, cfg)
+    if injections:
+        # Each failure cuts over early or adds a replacement stream.
+        lo, hi = max(0, lo - len(injections)), hi + len(injections)
     checks.append(("handoff count", lo <= len(handoff_lines) <= max(hi, lo),
                    f"{len(handoff_lines)} (expected {lo}..{max(hi, lo)})"))
     n_forced = sum(1 for p in parsed if p[1] == "forced")
@@ -871,6 +957,8 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
                 print(f"   cutover words: '{pb[0][1].text}' s{pb[0][1].speaker} | '{pa[0][1].text}' "
                       f"s{pa[0][1].speaker} (baseline s{pb[0][0].speaker} | s{pa[0][0].speaker})")
     checks.append(("no repeated words across anchors", dup_total == 0, f"{dup_total} repeats"))
+    if injections:
+        _report_injections(handoff, base, control, logs, log_times or [], injections, args.speed, checks, warns)
     if seam_total:
         checks.append(("old and new stream agree near every cut", sum(seam_total) == 0,
                        f"diffs per cut {seam_total}"))
@@ -942,6 +1030,7 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
             "eot": {name: _eots(r) for name, r in (("handoff", handoff), ("baseline", base),
                                                    ("baseline2", control)) if r is not None},
             "logs": logs,
+            "injections": [{k: v for k, v in r.items() if k != "wall"} for r in (injections or [])],
         }, indent=1))
 
     print("=" * 78)
@@ -953,6 +1042,66 @@ def _report(args: argparse.Namespace, handoff: Run, base: Run | None, logs: list
     print(f"RESULT: {'PASS' if passed else 'FAIL'} ({len(handoff_lines)} handoffs, {n_forced} forced, "
           f"{audio_seconds:.0f}s audio, api={args.api}, model={args.model}, diarize={args.diarize})")
     return 0 if passed else 1
+
+
+def _report_injections(handoff: Run, base: Run | None, control: Run | None, logs: list[str],
+                       log_times: list[float], injections: list[dict[str, Any]], speed: float,
+                       checks: list[tuple[str, bool, str]], warns: list[str]) -> None:
+    """Per injected failure: how the session recovered, how late results
+    were, and the words lost or repeated against the baseline."""
+    from statistics import median
+
+    def lateness(run: Run, lo: float, hi: float) -> list[float]:
+        return [arr - (run.t0 + end / speed) for arr, end in run.arrivals if lo <= end < hi]
+
+    def fmt(xs: list[float]) -> str:
+        return f"median {median(xs):5.2f}s max {max(xs):5.2f}s (n={len(xs)})" if xs else "n/a"
+
+    recovered = 0
+    for k, rec in enumerate(injections, 1):
+        at, wall = rec["at"], rec["wall"]
+        kind = "cut over to the open next stream" if rec["next_open"] else "replacement stream"
+        print(f"-- injected failure {k}: stream {rec['stream']} at {at:.2f}s (asked {rec['asked']}:{rec['cond']}), "
+              f"{kind}")
+        later = [(tm, line) for tm, line in zip(log_times, logs) if tm >= wall]
+        for tm, line in later:
+            if line.startswith("stream handoff:") and any(s in line for s in (
+                    "failed", "replacement", "cutting over", "no working replacement")) or line.startswith("handoff #"):
+                print(f"   +{tm - wall:6.2f}s {line[:220]}")
+            if line.startswith("handoff #"):
+                break
+        cut = next((tm for tm, line in later if line.startswith("handoff #")), None)
+        if cut is not None and cut - wall < 120:
+            recovered += 1
+        print(f"   cutover {('%.2fs' % (cut - wall)) if cut is not None else 'never'} after the failure")
+        first = next((arr for arr, end in handoff.arrivals if end > at and arr >= wall), None)
+        print(f"   first final result past the failure arrived "
+              f"{('%.2fs' % (first - wall)) if first is not None else 'never'} after it")
+        print(f"   result lateness, audio {at:.0f}-{at + 30:.0f}s: handoff {fmt(lateness(handoff, at, at + 30))}"
+              + (f"; baseline {fmt(lateness(base, at, at + 30))}" if base is not None else ""))
+        if base is None:
+            continue
+        lo, hi = at - 15, at + 15
+        for label, other in (("handoff", handoff), ("baseline2", control)):
+            if other is None:
+                continue
+            ops = _diff_ops(_window(base.words, lo, hi), _window(other.words, lo, hi))
+            lost = sum(len(bb) for op, bb, _ in ops if op == "delete")
+            extra = sum(len(hh) for op, _, hh in ops if op == "insert")
+            sub = sum(max(len(bb), len(hh)) for op, bb, hh in ops if op == "replace")
+            print(f"   {label:9} vs baseline, {lo:.0f}-{hi:.0f}s: {lost} lost, {extra} extra, {sub} substituted "
+                  f"({len(_window(base.words, lo, hi))} baseline words)")
+            for op, bb, hh in ops:
+                print(f"      {op:7} baseline [{_fmt_plain(bb)}] {label} [{_fmt_plain(hh)}]")
+            if label == "handoff":
+                rec.update(lost=lost, extra=extra, substituted=sub)
+            else:
+                rec.update(control_lost=lost, control_extra=extra, control_substituted=sub)
+        if rec.get("lost", 0) + rec.get("extra", 0) > rec.get("control_lost", 0) + rec.get("control_extra", 0):
+            warns.append(f"injected failure {k} at {at:.1f}s: {rec.get('lost')} lost / {rec.get('extra')} extra "
+                         f"words vs baseline (baseline2 {rec.get('control_lost')} / {rec.get('control_extra')})")
+    checks.append(("every injected failure recovered", recovered == len(injections),
+                   f"{recovered}/{len(injections)} cut over within 120 s"))
 
 
 async def _amain(args: argparse.Namespace) -> int:
@@ -1004,7 +1153,7 @@ async def _amain(args: argparse.Namespace) -> int:
     await asyncio.gather(*tasks)
     reference = Path(args.reference).read_text() if args.reference else None
     return _report(args, handoff, base, capture.lines, reference, len(pcm) / (2 * sample_rate), handoff_cfg,
-                   factory.taps, control)
+                   factory.taps, control, capture.times, factory.injections)
 
 
 def _load_audio(args: argparse.Namespace) -> tuple[bytes, int]:
@@ -1079,6 +1228,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="skip the second single-stream run (baseline2) that measures the nondeterminism floor")
     p.add_argument("--reference", help="reference transcript text file")
     p.add_argument("--cloud", action="store_true", help="use the hosted Deepgram API instead of SageMaker")
+    p.add_argument("--inject-failure", type=_parse_injections, default=[],
+                   help="make the primary stream fail at these session seconds, e.g. 45:none,130:open (none: "
+                        "only while no next stream is open; open: only while one is; any: at once)")
     p.add_argument("--out", help="write words and logs as JSON")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)

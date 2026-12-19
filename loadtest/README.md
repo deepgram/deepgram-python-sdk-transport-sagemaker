@@ -151,6 +151,15 @@ identical single streams differ. It reports:
 the same bytes, paced by audio time. `--out` writes every run's words, each
 inner stream's own words, and the log lines as JSON.
 
+`--inject-failure 45:none,130:open` makes the then-primary stream fail like a
+dropped connection at those session seconds, once the condition holds:
+`none` waits until no next stream is open (the transport opens a replacement),
+`open` until one is (it takes over at once), `any` does not wait. For each
+failure the report shows how the session recovered, when the cutover and the
+first final result after the failure came, how late results were next to the
+baseline, and the words lost, extra or substituted against the baseline
+within 15 s (with `baseline2` as the floor).
+
 The last lines are `PASS`/`FAIL` per check and a `RESULT` line; the exit code
 is 0 on PASS.
 
@@ -162,6 +171,9 @@ python -m loadtest.handoff <endpoint> --region us-east-2 --diarize \
 
 # MP3 through the same test.
 python -m loadtest.handoff <endpoint> --region us-east-2 --file ./call.wav --audio-format mp3
+
+# A failure with no next stream open, then one while a next stream is open.
+python -m loadtest.handoff <endpoint> --region us-east-2 --inject-failure 45:none,130:open
 
 # Flux STT: v2/listen is selected from the model name.
 python -m loadtest.handoff <flux-endpoint> --region us-east-2 --model flux-general-en
