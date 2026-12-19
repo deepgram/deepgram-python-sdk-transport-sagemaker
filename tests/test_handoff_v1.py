@@ -616,3 +616,35 @@ class TestCloseWhileConnecting:
         await ht.close()
         await _settle()
         assert sorted(closed) == [0, 1]
+
+
+class TestParserSafety:
+    async def test_audio_time_that_stops_advancing_turns_handoff_off(self):
+        script = make_script(60)
+
+        def freeze(i: int) -> None:
+            if i == 100:  # 10 s: the parser stops advancing (lost its place)
+                p = s.ht._parser
+                assert p is not None
+                orig = p.feed
+
+                def stuck(raw: bytes) -> None:
+                    t = p.seconds
+                    orig(raw)
+                    p.seconds = t
+                p.feed = stuck  # type: ignore[method-assign]
+
+        s = Session(60, script)
+        await s.run(on_chunk=freeze)
+        assert s.ht._disabled_reason is not None and "stopped" in s.ht._disabled_reason
+        assert s.ht._ring is None and s.ht._candidate is None and s.ht.handoff_count == 0
+        assert_continuous(s)
+
+    async def test_buffered_audio_is_capped(self, monkeypatch):
+        import deepgram_sagemaker.handoff.transport as ht_module
+
+        monkeypatch.setattr(ht_module, "MAX_RING_BYTES", 64_000)  # 2 s of audio, below the pre-roll
+        s = Session(20, make_script(20))
+        await s.run()
+        assert s.ht._disabled_reason is not None and "buffered" in s.ht._disabled_reason
+        assert_continuous(s)

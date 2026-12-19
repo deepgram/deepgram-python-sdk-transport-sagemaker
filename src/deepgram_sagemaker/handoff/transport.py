@@ -44,6 +44,13 @@ CANDIDATE_RETRY_DELAY = 5.0
 MAX_CANDIDATE_FAILURES = 5
 # Size of the pieces the pre-roll audio is sent in.
 PREROLL_CHUNK_BYTES = 8192
+# Wall-clock seconds audio may keep arriving without its parsed time moving
+# before the parser is taken to have lost its place.
+STALL_SECONDS = 30.0
+# A next stream opens only if the audio time moved this recently.
+FRESH_SECONDS = 5.0
+# Hard cap on buffered audio; reaching it turns the handoff off.
+MAX_RING_BYTES = 256 << 20
 
 InnerFactory = Callable[[str], Any]
 
@@ -128,6 +135,8 @@ class HandoffTransport(SageMakerTransport):
         self._disabled_reason: str | None = None
         self._ring: AudioRing | None = AudioRing(0)
         self._format_logged = False
+        self._last_seconds = 0.0
+        self._advanced_at: float | None = None  # wall clock when the audio time last moved
         if reason is not None:
             self._disable(reason)
 
@@ -239,12 +248,22 @@ class HandoffTransport(SageMakerTransport):
         if parser.ready and not self._format_logged:
             self._format_logged = True
             logger.info("stream handoff: audio is %s", parser.describe())
+        now = self.now()
+        if parser.seconds > self._last_seconds or self._advanced_at is None:
+            self._last_seconds = parser.seconds
+            self._advanced_at = now
+        elif parser.ready and now - self._advanced_at > STALL_SECONDS:
+            self._disable(f"audio time stopped at {parser.seconds:.1f}s while audio kept arriving; "
+                          "the audio parser may have lost its place")
+            return
         # Keep the pre-roll plus a margin; never drop bytes a candidate may still need.
         keep = parser.keep_from(self._config.handoff_preroll + GRID_SLACK + 1.0)
         if self._candidate is not None:
             keep = min(keep, self._candidate.offset_bytes)
         ring.trim(keep)
         parser.prune(ring.start)
+        if ring.end - ring.start > MAX_RING_BYTES:
+            self._disable(f"more than {MAX_RING_BYTES >> 20} MiB of audio buffered")
 
     @property
     def audio_seconds(self) -> float:
@@ -304,6 +323,9 @@ class HandoffTransport(SageMakerTransport):
             and self._parser.ready
             and age >= open_at
             and now >= self._next_attempt
+            # The audio time must be current: a parser that stopped advancing
+            # would start the next stream from a stale point.
+            and self._advanced_at is not None and now - self._advanced_at <= FRESH_SECONDS
         ):
             self._connecting = True
             self._spawn(self._open_candidate())

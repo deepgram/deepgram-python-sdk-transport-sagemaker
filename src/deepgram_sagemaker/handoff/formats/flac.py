@@ -148,6 +148,16 @@ _MAX_HEADER = 16
 MAX_FRAME = 1 << 20
 
 
+def _verbatim_bound(header: bytes | bytearray, block: int) -> int:
+    """Upper bound of a frame's size: its samples stored uncompressed (the
+    channel and bit-depth codes in the frame header), plus headers and padding."""
+    ch_code, bps_code = header[3] >> 4, (header[3] >> 1) & 7
+    channels = ch_code + 1 if ch_code < 8 else 2
+    bits = {1: 8, 2: 12, 4: 16, 5: 20, 6: 24}.get(bps_code, 32)
+    # Side channels in stereo modes take one extra bit per sample.
+    return block * channels * (bits + 1) // 8 + 1024
+
+
 class FlacParser(AudioParser):
     name = "flac"
 
@@ -223,8 +233,11 @@ class FlacParser(AudioParser):
                 self.ready = True
             nxt = self._find_next(buf)
             if nxt is None:
-                if len(buf) > MAX_FRAME:
-                    self.fail("FLAC frame too long; stream not understood")
+                # A damaged frame hides the next header (its CRC never matches):
+                # no frame is larger than its samples stored uncompressed.
+                limit = min(MAX_FRAME, _verbatim_bound(buf.data, self._cur.block))
+                if len(buf) > limit:
+                    self.fail("FLAC frame sync lost (no valid next frame header); stream not understood")
                 return
             start, end = buf.base, buf.base + nxt
             self.frames.append((start, end))

@@ -393,3 +393,44 @@ def test_wav_next_query_leaves_out_default_channels() -> None:
     assert with_raw_format("model=flux-general-en", AudioFormat("linear16", 16000, 1)) == (
         "model=flux-general-en&encoding=linear16&sample_rate=16000")
     assert with_raw_format("channels=2", AudioFormat("linear16", 8000, 2)).endswith("&channels=2")
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("junk", [b"\x00", b"\xff", b"\x00\x00\x00\x00\x00", bytes(range(7, 44))])
+@pytest.mark.parametrize("name", list(ENCODINGS))
+def test_damaged_stream_resyncs_or_fails_never_freezes(name: str, junk: bytes, fixtures: dict[str, bytes]) -> None:
+    """Stray bytes mid-stream (an application framing bug) must either be
+    skipped (frame-sync formats) or stop the parser with a reason. A parser
+    that silently stops advancing would keep every byte from then on."""
+    if name not in fixtures:
+        pytest.skip(f"ffmpeg cannot encode {name}")
+    data = fixtures[name]
+    p = DetectingParser()
+    half = len(data) // 2
+    _feed(p, data[:half])
+    p.feed(junk)
+    _feed(p, data[half:], seed=3)
+    assert p.reason is not None or p.seconds == pytest.approx(DURATION, abs=0.15), (p.seconds, p.reason)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", list(ENCODINGS))
+def test_truncated_stream_is_not_an_error(name: str, fixtures: dict[str, bytes]) -> None:
+    if name not in fixtures:
+        pytest.skip(f"ffmpeg cannot encode {name}")
+    data = fixtures[name]
+    for frac in (0.003, 0.2, 0.7):
+        p = DetectingParser()
+        _feed(p, data[:int(len(data) * frac)])
+        assert p.reason is None
+        assert p.seconds <= DURATION * frac + 1.0 or frac < 0.01
+
+
+def test_matroska_rejects_invalid_element_headers() -> None:
+    from deepgram_sagemaker.handoff.formats.matroska import _malformed
+
+    assert _malformed(b"\x00\x81")  # zero first byte
+    assert _malformed(b"\x08\x00\x00\x00\x00")  # ID longer than 4 bytes
+    assert _malformed(b"\xa3\x00")  # zero first size byte
+    assert not _malformed(b"\xa3")  # not complete yet
+    assert not _malformed(b"\x1f\x43\xb6\x75\x01")

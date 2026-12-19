@@ -38,6 +38,13 @@ CODEC_PRIVATE = 0x63A2
 # Segment-level elements: one of these ends a Cluster of unknown size.
 _SEGMENT_LEVEL = {CLUSTER, INFO, TRACKS, 0x114D9B74, 0x1C53BB6B, 0x1254C367, 0x1043A770, 0x1941A469}
 UNKNOWN = -1
+# Elements a Cluster can hold (Timecode, SimpleBlock, BlockGroup, Position,
+# PrevSize, SilentTracks, EncryptedBlock, Void, CRC-32). Anything else means
+# the parser has lost its place in the stream.
+_CLUSTER_LEVEL = {TIMECODE, SIMPLE_BLOCK, BLOCK_GROUP, 0xA7, 0xAB, 0x5854, 0xAF, 0xEC, 0xBF}
+# No element of a live audio stream (other than a Segment or Cluster, whose
+# bodies are parsed) is this large; a larger size means lost sync.
+MAX_ELEMENT = 64 << 20
 
 
 def read_vint(b: bytes | bytearray, pos: int, keep_marker: bool) -> tuple[int, int] | None:
@@ -63,6 +70,20 @@ def read_vint(b: bytes | bytearray, pos: int, keep_marker: bool) -> tuple[int, i
     if not keep_marker and all_ones:
         return UNKNOWN, length
     return value, length
+
+
+def _malformed(b: bytes | bytearray) -> bool:
+    """True if the bytes at the start cannot begin an element header (as
+    opposed to not being complete yet): a zero first byte, an ID longer than
+    4 bytes, or a zero first byte in the size."""
+    if not b:
+        return False
+    if b[0] == 0 or b[0] < 0x10:  # IDs are 1 to 4 bytes long
+        return True
+    idlen = 1
+    while not b[0] & (0x80 >> (idlen - 1)):
+        idlen += 1
+    return len(b) > idlen and b[idlen] == 0
 
 
 def element_header(b: bytes | bytearray, pos: int = 0) -> tuple[int, int, int] | None:
@@ -162,8 +183,16 @@ class MatroskaParser(AudioParser):
                 self._level = "segment"
             h = element_header(buf.data)
             if h is None:
+                if _malformed(buf.data):
+                    self.fail("Matroska element sync lost (invalid element header)")
                 return
             eid, size, hl = h
+            if eid > 0xFFFFFFFF:
+                self.fail("Matroska element sync lost (element ID longer than 4 bytes)")
+                continue
+            if eid not in (SEGMENT, CLUSTER) and size != UNKNOWN and size > MAX_ELEMENT:
+                self.fail("Matroska element sync lost (implausible element size)")
+                continue
             if self._level == "top":
                 if eid == EBML and size != UNKNOWN:
                     if len(buf) < hl + size:
@@ -206,6 +235,9 @@ class MatroskaParser(AudioParser):
                     self._skip = hl + size
                 continue
             # cluster level
+            if eid not in _CLUSTER_LEVEL:
+                self.fail(f"Matroska element sync lost (unexpected element 0x{eid:X} in a Cluster)")
+                continue
             if eid == TIMECODE:
                 if size == UNKNOWN or len(buf) < hl + size:
                     if size == UNKNOWN:
