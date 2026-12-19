@@ -158,7 +158,9 @@ class ListenV2Strategy(HandoffStrategy):
         if stream.index == 0 and self.first_request_id is None and isinstance(msg.get("request_id"), str):
             self.first_request_id = msg["request_id"]
         if stream.role is Role.PRIMARY:
-            if self.new is not None and self.pending is not None:
+            if self.new is not None and self.pending is not None and msg.get("type") == "TurnInfo":
+                # Only turn messages can be replaced by the new stream's; the
+                # application still gets the old stream's acks and errors.
                 self.held.append(msg)
                 self._evaluate()
                 return

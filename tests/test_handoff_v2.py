@@ -238,3 +238,28 @@ def test_emergency_cut_keeps_turns_the_new_stream_finished_later():
     st.emergency()  # the old stream fails
     assert len(host.cuts) == 1
     assert _ends(host) == [(50, ["x"]), (51, ["hello", "there"]), (52, ["yes"])]
+
+
+def test_acks_and_errors_are_not_held_while_a_cut_is_checked():
+    from deepgram_sagemaker.handoff.listen_v1 import ListenV1Strategy
+    from deepgram_sagemaker.handoff.listen_v2 import ListenV2Strategy
+    from deepgram_sagemaker.handoff.strategy import Role, StreamInfo
+
+    for cls, transcript in ((ListenV1Strategy, {"type": "Results", "is_final": True, "start": 50.0, "duration": 1.0,
+                                                "channel": {"alternatives": [{"transcript": "", "words": []}]}}),
+                            (ListenV2Strategy, {"type": "TurnInfo", "event": "Update", "turn_index": 3,
+                                                "audio_window_start": 50.0, "audio_window_end": 51.0,
+                                                "words": []})):
+        host = _Host(1000.0)
+        st = cls(host, {})
+        old = StreamInfo(0, 0.0, Role.PRIMARY)
+        new = StreamInfo(1, 40.0, Role.CANDIDATE, live_from=45.0)
+        st.begin(old, new)
+        st.pending = 49.0  # a cut point is being checked
+        st.pending_since = 0.0
+        st._evaluate = lambda: None  # type: ignore[method-assign]  # keep the check open
+        for msg in ({"type": "ConfigureSuccess"}, {"type": "Error", "description": "x"}):
+            st.on_message(old, json.dumps(msg))
+        st.on_message(old, json.dumps(transcript))
+        assert [m["type"] for m in host.out] == ["ConfigureSuccess", "Error"], cls.__name__
+        assert [m["type"] for m in st.held] == [transcript["type"]]

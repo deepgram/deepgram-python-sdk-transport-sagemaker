@@ -44,6 +44,8 @@ from .words import (
     vote_speakers,
 )
 
+# Messages of A that are held while a cut point is checked.
+_HELD_TYPES = frozenset({"Results", "UtteranceEnd", "SpeechStarted"})
 # How long A's messages may be held while B catches up (seconds, wall clock).
 PENDING_TIMEOUT = 4.0
 # B's word after the matched boundary word may start at most this much before
@@ -149,7 +151,9 @@ class ListenV1Strategy(HandoffStrategy):
             if isinstance(rid, str):
                 self.request_ids.setdefault(stream.index, rid)
         if stream.role is Role.PRIMARY:
-            if self.new is not None and self.pending is not None:
+            if self.new is not None and self.pending is not None and msg_type in _HELD_TYPES:
+                # Only results and their timing events can be replaced by the
+                # new stream's; the application still gets acks and errors.
                 if not (msg_type == "Results" and not msg.get("is_final")):
                     self.held.append(msg)
                 self._evaluate()
