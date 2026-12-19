@@ -200,6 +200,7 @@ class SageMakerTransport:
         query_string: str,
         *,
         reconnect_mid_stream: bool = True,
+        credentials: Any = "resolve",
     ) -> None:
         self._config = config
         # False for streams a HandoffTransport manages: after the server has
@@ -248,7 +249,13 @@ class SageMakerTransport:
         # still pace the next attempt.
         self._retry_not_before = 0.0
 
-        self._setup_credentials()
+        # "resolve" (the default) resolves AWS credentials with boto3 now;
+        # None skips that (already done); frozen credentials are exported as
+        # given (resolved off the event loop by the caller).
+        if credentials == "resolve":
+            self._setup_credentials()
+        elif credentials is not None:
+            _export_credentials(credentials)
 
     def _setup_credentials(self) -> None:
         """Resolve AWS credentials via boto3 (if available) into env vars.
@@ -259,22 +266,9 @@ class SageMakerTransport:
         credential chain (env vars, shared credentials file, IAM role, etc.)
         and write the resolved values back so the resolver can find them.
         """
-        try:
-            import boto3
-        except ImportError:
-            return
-        try:
-            session = boto3.Session(region_name=self.region)
-            creds = session.get_credentials()
-            if creds is None:
-                return
-            frozen = creds.get_frozen_credentials()
-            os.environ["AWS_ACCESS_KEY_ID"] = frozen.access_key
-            os.environ["AWS_SECRET_ACCESS_KEY"] = frozen.secret_key
-            if frozen.token:
-                os.environ["AWS_SESSION_TOKEN"] = frozen.token
-        except Exception as exc:
-            logger.debug("Could not load boto3 credentials: %s", exc)
+        frozen = resolve_credentials(self.region)
+        if frozen is not None:
+            _export_credentials(frozen)
 
     async def _ensure_connected(self) -> None:
         """Lazily establish the SageMaker BiDi stream, with retry/backoff.
@@ -701,6 +695,30 @@ class SageMakerTransport:
         finally:
             await self._close_client()
         logger.info("Closed SageMaker connection: %s", self.endpoint_name)
+
+
+def resolve_credentials(region: str) -> Any:
+    """Frozen AWS credentials from boto3's credential chain, or None. Blocking
+    (it may read files or call an instance metadata service)."""
+    try:
+        import boto3
+    except ImportError:
+        return None
+    try:
+        creds = boto3.Session(region_name=region).get_credentials()
+        return creds.get_frozen_credentials() if creds is not None else None
+    except Exception as exc:
+        logger.debug("Could not load boto3 credentials: %s", exc)
+        return None
+
+
+def _export_credentials(frozen: Any) -> None:
+    """Write credentials where the client's ``EnvironmentCredentialsResolver``
+    reads them. Call it on the event loop thread, not from a worker thread."""
+    os.environ["AWS_ACCESS_KEY_ID"] = frozen.access_key
+    os.environ["AWS_SECRET_ACCESS_KEY"] = frozen.secret_key
+    if frozen.token:
+        os.environ["AWS_SESSION_TOKEN"] = frozen.token
 
 
 def _cancelling() -> bool:

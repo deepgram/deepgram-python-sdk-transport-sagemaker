@@ -31,7 +31,7 @@ import time
 from typing import Any, Callable
 
 from ..config import SageMakerConfig
-from ..transport import SageMakerTransport, _summarize, logger
+from ..transport import SageMakerTransport, _summarize, logger, resolve_credentials
 from .audio import AudioFormat, AudioRing, query_params
 from .formats import AudioParser, Forwarder, parser_for
 from .formats.base import GRID_SLACK
@@ -119,14 +119,17 @@ class HandoffTransport(SageMakerTransport):
         tick_interval: float = 0.25,
     ) -> None:
         super().__init__(config, invocation_path, query_string)
+        # Credentials for the next inner stream: None reuses what this
+        # transport exported at construction (stream 0).
+        self._next_credentials: Any = None
         self._inner_factory: InnerFactory = inner_factory or (
-            lambda qs: SageMakerTransport(config, invocation_path, qs, reconnect_mid_stream=False)
+            lambda qs: SageMakerTransport(config, invocation_path, qs, reconnect_mid_stream=False,
+                                          credentials=self._next_credentials)
         )
-        # Building a SageMakerTransport resolves AWS credentials with boto3 (a
-        # blocking call, and deliberately repeated per stream so temporary
-        # credentials are fresh hours into a session): next streams are built
-        # off the event loop.
-        self._build_in_thread = inner_factory is None
+        # Credentials are resolved again for each next stream, so temporary
+        # ones stay fresh hours into a session. boto3 blocks, so that runs in
+        # a worker thread; the environment is written on the loop thread.
+        self._resolve_in_thread = inner_factory is None
         self._clock = clock or time.monotonic
         self._tick_interval = tick_interval
         self._params = query_params(query_string)
@@ -359,8 +362,9 @@ class HandoffTransport(SageMakerTransport):
         index = len(self._streams)
         qs = self._parser.next_query(self.query_string)
         try:
-            inner = (await asyncio.to_thread(self._inner_factory, qs) if self._build_in_thread
-                     else self._inner_factory(qs))
+            if self._resolve_in_thread:
+                self._next_credentials = await asyncio.to_thread(resolve_credentials, self.region)
+            inner = self._inner_factory(qs)
         except Exception as exc:  # noqa: BLE001 -- retried later
             logger.warning("stream handoff: stream %d could not be created: %s", index, _summarize(exc))
             self._connecting = False
@@ -382,7 +386,7 @@ class HandoffTransport(SageMakerTransport):
                 await connect()
         except asyncio.CancelledError:
             # The session is closing: release the half-open stream too.
-            asyncio.ensure_future(self._close_inner(s))
+            self._spawn(self._close_inner(s))
             raise
         except Exception as exc:  # noqa: BLE001 -- retried later
             logger.warning("stream handoff: stream %d failed to open: %s; retrying in %.0fs", index,
@@ -573,8 +577,12 @@ class HandoffTransport(SageMakerTransport):
             logger.exception("stream handoff: strategy failed on a message; disabling handoff")
             self._fail_safe()
             if s.info.role is Role.PRIMARY:
-                # Better a result on the stream's own timeline than a lost one.
-                self._out.put_nowait(msg)
+                if s.info.index == 0:
+                    self._out.put_nowait(msg)  # the first stream's timeline is the session's
+                else:
+                    # Unshifted, it would carry the wrong times and request id.
+                    logger.error("stream handoff: dropped a message of stream %d that could not be mapped "
+                                 "onto the session", s.info.index)
 
     def _on_stream_ended(self, s: _Stream) -> None:
         if self._closed:

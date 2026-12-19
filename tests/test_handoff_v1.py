@@ -679,27 +679,32 @@ class TestHousekeeping:
         await s.run(before_audio=msgs)
         assert s.ht._configure_history == msgs[3:]
 
-    async def test_next_streams_are_built_off_the_event_loop(self, monkeypatch):
+    async def test_credentials_resolve_off_the_loop_and_export_on_it(self, monkeypatch):
+        import threading
+        from types import SimpleNamespace
+
         import deepgram_sagemaker.handoff.transport as ht_module
+        import deepgram_sagemaker.transport as base_module
 
-        threads: list[Any] = []
-        real = asyncio.to_thread
+        where: dict[str, Any] = {}
 
-        async def spy(fn: Any, *a: Any) -> Any:
-            threads.append(fn)
-            return await real(fn, *a)
+        def fake_resolve(region: str) -> Any:
+            where["resolve"] = threading.current_thread()
+            return SimpleNamespace(access_key="AK", secret_key="SK", token=None)
 
-        monkeypatch.setattr(ht_module.asyncio, "to_thread", spy)
+        def fake_export(frozen: Any) -> None:
+            where["export"] = threading.current_thread()
+
+        monkeypatch.setattr(ht_module, "resolve_credentials", fake_resolve)
+        monkeypatch.setattr(base_module, "_export_credentials", fake_export)
+        monkeypatch.setattr(base_module.SageMakerTransport, "_setup_credentials", lambda self: None)
         ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000")
-        assert ht._build_in_thread
-        made: list[str] = []
-        ht._inner_factory = lambda qs: made.append(qs) or _Inner()  # type: ignore[assignment,func-returns-value]
-        ht._start = lambda: None  # type: ignore[method-assign]
         ht._primary = ht_module._Stream(_Inner(), ht_module.StreamInfo(0, 0.0, ht_module.Role.PRIMARY), 0.0)
         ht._parser = ht_module.parser_for(ht._params)[0]
         ht._ring = ht_module.AudioRing(0)
         await ht._open_candidate()
-        assert threads and made
+        assert where["resolve"] is not threading.main_thread()
+        assert where["export"] is threading.main_thread()
         await ht.close()
 
 
@@ -718,3 +723,19 @@ async def test_next_stream_opens_while_only_keepalives_arrive():
         await _settle()
     assert len(s.engines) == 2 and s.ht._candidate is not None
     await s.ht.close()
+
+
+async def test_strategy_error_after_a_handoff_never_leaks_raw_results(caplog):
+    caplog.set_level(logging.ERROR, logger="deepgram_sagemaker")
+    s = Session(70, make_script(70))
+
+    def break_strategy(i: int) -> None:
+        if i == 600 and s.ht.handoff_count == 1:
+            def boom(stream: Any, text: str) -> None:
+                raise RuntimeError("strategy bug")
+            s.ht._strategy.on_message = boom  # type: ignore[method-assign]
+
+    await s.run(on_chunk=break_strategy)
+    assert s.ht.handoff_count == 1 and s.ht._disabled_reason == "internal handoff error"
+    assert all(m["metadata"]["request_id"] == "req-0" for m in s.finals())
+    assert any("could not be mapped" in r.getMessage() for r in caplog.records)
