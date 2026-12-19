@@ -47,6 +47,8 @@ PREROLL_CHUNK_BYTES = 8192
 # Wall-clock seconds audio may keep arriving without its parsed time moving
 # before the parser is taken to have lost its place.
 STALL_SECONDS = 30.0
+# Configure messages kept for replay to next streams.
+MAX_CONFIGURE_HISTORY = 256
 # A next stream opens only if the audio time moved this recently.
 FRESH_SECONDS = 5.0
 # Hard cap on buffered audio; reaching it turns the handoff off.
@@ -118,6 +120,11 @@ class HandoffTransport(SageMakerTransport):
         self._inner_factory: InnerFactory = inner_factory or (
             lambda qs: SageMakerTransport(config, invocation_path, qs, reconnect_mid_stream=False)
         )
+        # Building a SageMakerTransport resolves AWS credentials with boto3 (a
+        # blocking call, and deliberately repeated per stream so temporary
+        # credentials are fresh hours into a session): next streams are built
+        # off the event loop.
+        self._build_in_thread = inner_factory is None
         self._clock = clock or time.monotonic
         self._tick_interval = tick_interval
         self._params = query_params(query_string)
@@ -140,6 +147,8 @@ class HandoffTransport(SageMakerTransport):
         if reason is not None:
             self._disable(reason)
 
+        # Results for the application. Unbounded, like a single stream's: the
+        # application is expected to keep reading.
         self._out: asyncio.Queue[Any] = asyncio.Queue()
         self._eof = False
         self._started = False
@@ -336,7 +345,16 @@ class HandoffTransport(SageMakerTransport):
         assert self._primary is not None and self._parser is not None and self._ring is not None
         index = len(self._streams)
         qs = self._parser.next_query(self.query_string)
-        s = _Stream(self._inner_factory(qs), StreamInfo(index, 0.0, Role.CANDIDATE), self.now())
+        try:
+            inner = (await asyncio.to_thread(self._inner_factory, qs) if self._build_in_thread
+                     else self._inner_factory(qs))
+        except Exception as exc:  # noqa: BLE001 -- retried later
+            logger.warning("stream handoff: stream %d could not be created: %s", index, _summarize(exc))
+            self._connecting = False
+            self._count_candidate_failure()
+            self._next_attempt = self.now() + CANDIDATE_RETRY_DELAY
+            return
+        s = _Stream(inner, StreamInfo(index, 0.0, Role.CANDIDATE), self.now())
         primary = self._primary
         logger.info(
             "stream handoff: opening stream %d (stream %d is %.1fs old, %.1fs of audio sent)",
@@ -590,6 +608,8 @@ class HandoffTransport(SageMakerTransport):
             logger.exception("stream handoff: emergency cutover failed")
 
     def _finish(self, item: Any) -> None:
+        if self._ticker is not None:
+            self._ticker.cancel()  # the session has ended: no more handoffs
         self._out.put_nowait(item if item is not None else None)
         if item is not None:
             self._out.put_nowait(None)
@@ -643,7 +663,14 @@ class HandoffTransport(SageMakerTransport):
             if rest:
                 primary.enqueue(rest)
         elif msg_type == "Configure":
-            self._configure_history.append(text)
+            # Replayed in order to every next stream. Repeats of the latest one
+            # change nothing; past the cap the oldest are dropped.
+            if not self._configure_history or self._configure_history[-1] != text:
+                self._configure_history.append(text)
+                if len(self._configure_history) > MAX_CONFIGURE_HISTORY:
+                    del self._configure_history[0]
+                    logger.warning("stream handoff: more than %d Configure messages; the oldest is not "
+                                   "replayed to next streams", MAX_CONFIGURE_HISTORY)
             if candidate is not None:
                 candidate.enqueue(text)
                 candidate.info.suppress_acks += 1

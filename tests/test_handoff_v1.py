@@ -660,3 +660,44 @@ def test_shift_moves_search_hit_times():
     hit = msg["channel"]["search"][0]["hits"][0]
     assert (hit["start"], hit["end"]) == (101.0, 101.2)
     assert msg["channel"]["alternatives"][0]["words"][0]["start"] == 101.0
+
+
+class TestHousekeeping:
+    async def test_ticker_stops_when_the_session_ends(self):
+        s = Session(20, make_script(20), options=lambda i: EngineOptions(end_at=10.0))
+        await s.run(close=False)
+        assert s.ht._eof and s.ht._ticker is not None
+        await _settle()
+        assert s.ht._ticker.done()
+
+    async def test_configure_history_drops_repeats_and_is_capped(self, monkeypatch):
+        import deepgram_sagemaker.handoff.transport as ht_module
+
+        monkeypatch.setattr(ht_module, "MAX_CONFIGURE_HISTORY", 3)
+        s = Session(1, make_script(1))
+        msgs = [json.dumps({"type": "Configure", "n": n}) for n in (1, 1, 1, 2, 3, 4)]
+        await s.run(before_audio=msgs)
+        assert s.ht._configure_history == msgs[3:]
+
+    async def test_next_streams_are_built_off_the_event_loop(self, monkeypatch):
+        import deepgram_sagemaker.handoff.transport as ht_module
+
+        threads: list[Any] = []
+        real = asyncio.to_thread
+
+        async def spy(fn: Any, *a: Any) -> Any:
+            threads.append(fn)
+            return await real(fn, *a)
+
+        monkeypatch.setattr(ht_module.asyncio, "to_thread", spy)
+        ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000")
+        assert ht._build_in_thread
+        made: list[str] = []
+        ht._inner_factory = lambda qs: made.append(qs) or _Inner()  # type: ignore[assignment,func-returns-value]
+        ht._start = lambda: None  # type: ignore[method-assign]
+        ht._primary = ht_module._Stream(_Inner(), ht_module.StreamInfo(0, 0.0, ht_module.Role.PRIMARY), 0.0)
+        ht._parser = ht_module.parser_for(ht._params)[0]
+        ht._ring = ht_module.AudioRing(0)
+        await ht._open_candidate()
+        assert threads and made
+        await ht.close()
