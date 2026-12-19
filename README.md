@@ -183,7 +183,12 @@ the old stream fails while the next one is open, the next one takes over at
 once. If the next stream returns an `Error` message (for example, because
 the endpoint does not accept the audio format), the transport abandons it and
 tries again 5 seconds later; after 5 failures in a row it turns the handoff off
-for the session. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
+for the session. Turning the handoff off only stops new streams: a session
+that has already handed off keeps one timeline. A stream that fails after the
+API has consumed some of its audio is not reconnected inside the session
+(the new connection would start its own timeline at zero): if the next
+stream is open it takes over at once, otherwise the error reaches the
+application. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
 whether it was agreed or forced, the overlap and agreement seconds, the stream
 ages, the anchor, the matched words and the speaker map.
 
@@ -249,7 +254,12 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   Containers are detected from the first bytes and keep the application's
   query string. Raw `speex` (its packets carry no length), MP4/M4A, AIFF,
   chained or multiplexed Ogg, and `multichannel=true` turn the handoff off
-  with a warning; the stream then ends at the SageMaker limit as before.
+  with a warning; the stream then ends at the SageMaker limit as before. So
+  does audio the parser loses its place in (for example, stray bytes inside
+  WebM, Matroska, FLAC or Ogg), audio that keeps arriving for 30 seconds
+  without its time moving, and more than 256 MiB of buffered audio. MP3 and
+  AAC skip stray bytes and carry on. Up to 256 `Configure` messages are kept
+  and replayed to each next stream.
 - For compressed audio, the new stream's timeline depends on how the
   decoder treats a stream that starts mid-file. Decoded with ffmpeg, the new
   stream lines up with the session to the sample for MP3, Ogg Opus, Ogg
@@ -284,7 +294,8 @@ like one stream, but these differences remain:
 - While a cut point is checked, the old stream's results are held back for up
   to 4 seconds (until the new stream's results reach the same point), so
   results can arrive a little later than usual around a cut. Interim results
-  in that time are dropped.
+  in that time are dropped. Other messages, such as `ConfigureSuccess` and
+  `Error`, are not held.
 - After a handoff, the words come from a stream that started with only the
   pre-roll as context. On the same audio, two single streams return the
   same words, but a stream that starts mid-session can transcribe some
