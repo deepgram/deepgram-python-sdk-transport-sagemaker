@@ -332,6 +332,32 @@ class TestFallbacks:
         assert any("failed to open" in r.getMessage() for r in caplog.records)
         assert_continuous(s)
 
+    async def test_results_stay_on_session_timeline_after_handoff_is_disabled(self):
+        """Every stream after the first fails: the handoff turns off, but the
+        stream that took over keeps its offset, request id and order."""
+        script = make_script(200)
+        s = Session(200, script, options=lambda i: EngineOptions(
+            connect_error=ConnectionError("boom") if i >= 2 else None))
+        await s.run()
+        assert s.ht.handoff_count == 1 and s.ht._disabled_reason is not None
+        assert_continuous(s)
+
+    async def test_parser_failure_during_overlap_abandons_next_stream(self):
+        script = make_script(70, seed=3)
+
+        def break_parser(i: int) -> None:
+            if i == 400 and s.ht._candidate is not None:  # 40 s, while the next stream is open
+                def boom(_raw: bytes) -> None:
+                    raise ValueError("bad audio")
+                assert s.ht._parser is not None
+                s.ht._parser.feed = boom  # type: ignore[method-assign]
+
+        s = Session(70, script)
+        await s.run(on_chunk=break_parser)
+        assert s.ht._disabled_reason is not None and "parser" in s.ht._disabled_reason
+        assert s.ht.handoff_count == 0 and s.ht._candidate is None
+        assert_continuous(s)
+
     async def test_forced_cut_at_deadline(self, caplog):
         # The new stream never pauses after a matched word in strict mode and
         # its last words never match, so only the forced/relaxed rules cut.

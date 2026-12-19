@@ -201,6 +201,11 @@ class HandoffTransport(SageMakerTransport):
                 )
         self._parser = None
         self._ring = None
+        # Turning the handoff off only stops new streams. A next stream that is
+        # already open has lost its audio tracking, so it is abandoned; results
+        # of a stream that already took over still go through the strategy.
+        if getattr(self, "_candidate", None) is not None:
+            self._abort_candidate(f"handoff disabled: {reason}", retry=False)
 
     def _account_audio(self, raw: bytes) -> None:
         parser, ring = self._parser, self._ring
@@ -464,7 +469,8 @@ class HandoffTransport(SageMakerTransport):
             if s.info.role is Role.PRIMARY:
                 self._out.put_nowait(msg)
             return
-        if self._disabled_reason is not None and self._candidate is None:
+        if self._disabled_reason is not None and self._candidate is None and s.info.index == 0:
+            # No handoff has happened: the first stream's results are the session's.
             if s.info.role is Role.PRIMARY:
                 self._out.put_nowait(msg)
             return
@@ -484,6 +490,7 @@ class HandoffTransport(SageMakerTransport):
             logger.exception("stream handoff: strategy failed on a message; disabling handoff")
             self._fail_safe()
             if s.info.role is Role.PRIMARY:
+                # Better a result on the stream's own timeline than a lost one.
                 self._out.put_nowait(msg)
 
     def _on_stream_ended(self, s: _Stream) -> None:
