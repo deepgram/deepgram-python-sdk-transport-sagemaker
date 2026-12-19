@@ -528,3 +528,51 @@ def test_speaker_silent_in_overlap_takes_an_unused_known_id() -> None:
     second(0)
     second(1)
     assert third(7) == 1
+
+
+class _Inner:
+    """Inner stream with a controllable send."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.gate = asyncio.Event()
+        self.q: asyncio.Queue[Any] = asyncio.Queue()
+        self.fail = fail
+
+    async def connect(self) -> None:
+        pass
+
+    async def send(self, data: Any) -> None:
+        if self.fail:
+            raise ConnectionError("broken pipe")
+        await self.gate.wait()  # slow network / flow control
+
+    async def recv(self) -> Any:
+        return await self.q.get()
+
+    async def close(self) -> None:
+        self.q.put_nowait(None)
+
+
+class TestSendNeverHangs:
+    async def test_close_during_a_blocked_send_fails_the_send(self):
+        ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000",
+                              inner_factory=lambda qs: _Inner())
+        t = asyncio.create_task(ht.send(b"\0" * 3200))
+        await asyncio.sleep(0.01)
+        await ht.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            await asyncio.wait_for(t, 2)
+
+    async def test_failed_send_without_a_waiter_does_not_stop_later_sends(self):
+        ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000",
+                              inner_factory=lambda qs: _Inner(fail=True))
+        await ht.connect()
+        assert ht._primary is not None
+        ht._primary.enqueue(b"\0" * 320)  # nobody waits for this one
+        await _settle()
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(ht.send(b"\0" * 3200), 2)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(ht.recv(), 2)
+        assert await asyncio.wait_for(ht.recv(), 2) is None  # the error is followed by end of stream
+        await ht.close()

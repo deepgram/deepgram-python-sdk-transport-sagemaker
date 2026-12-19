@@ -65,11 +65,26 @@ class _Stream:
         self.ended = False
         self.closed = False
         self.primed_at = 0.0
+        self.dead: BaseException | None = None  # set when the writer has stopped
+        self.reported = False  # a send failure was passed to the application
 
     def enqueue(self, data: Any, want_result: bool = False) -> asyncio.Future[None] | None:
         fut: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if want_result else None
+        if self.dead is not None:
+            if fut is not None:
+                fut.set_exception(self.dead)  # nothing will ever send it
+            return fut
         self.queue.put_nowait((data, fut))
         return fut
+
+    def stop_writing(self, exc: BaseException) -> None:
+        """Fails every queued and later send: no caller waits forever."""
+        if self.dead is None:
+            self.dead = exc
+        while not self.queue.empty():
+            _data, fut = self.queue.get_nowait()
+            if fut is not None and not fut.done():
+                fut.set_exception(self.dead)
 
 
 class HandoffTransport(SageMakerTransport):
@@ -415,6 +430,7 @@ class HandoffTransport(SageMakerTransport):
         for task in (s.writer, s.reader):
             if task is not None and task is not current and not task.done():
                 task.cancel()
+        s.stop_writing(RuntimeError("Transport is closed"))  # also if the writer never started
         try:
             await s.transport.close()
         except Exception as exc:  # noqa: BLE001
@@ -425,28 +441,40 @@ class HandoffTransport(SageMakerTransport):
     # Inner stream I/O
 
     async def _write_loop(self, s: _Stream) -> None:
-        while True:
-            data, fut = await s.queue.get()
-            try:
-                await s.transport.send(data)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                if fut is not None and not fut.done():
-                    fut.set_exception(exc)
-                    continue
-                if s.info.role is Role.CANDIDATE and s is self._candidate:
-                    self._abort_candidate(f"send failed: {_summarize(exc)}")
+        stopped: BaseException = RuntimeError("Transport is closed")
+        try:
+            while True:
+                data, fut = await s.queue.get()
+                try:
+                    await s.transport.send(data)
+                except asyncio.CancelledError:
+                    if fut is not None and not fut.done():
+                        fut.set_exception(stopped)  # the stream was closed mid-send
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    if fut is not None and not fut.done():
+                        fut.set_exception(exc)
+                        continue
+                    if s.info.role is Role.CANDIDATE and s is self._candidate:
+                        self._abort_candidate(f"send failed: {_summarize(exc)}")
+                        stopped = exc
+                        return
+                    if s.info.role is Role.PRIMARY:
+                        # Pass the failure on once and keep serving the queue:
+                        # later sends get their own error instead of hanging.
+                        if not s.reported:
+                            s.reported = True
+                            self._finish(exc)
+                        continue
+                    logger.info("stream handoff: send to draining stream %d failed: %s", s.info.index,
+                                _summarize(exc))
+                    stopped = exc
                     return
-                if s.info.role is Role.PRIMARY:
-                    self._out.put_nowait(exc)
-                    return
-                logger.info("stream handoff: send to draining stream %d failed: %s", s.info.index,
-                            _summarize(exc))
-                return
-            else:
-                if fut is not None and not fut.done():
-                    fut.set_result(None)
+                else:
+                    if fut is not None and not fut.done():
+                        fut.set_result(None)
+        finally:
+            s.stop_writing(stopped)
 
     async def _read_loop(self, s: _Stream) -> None:
         try:
