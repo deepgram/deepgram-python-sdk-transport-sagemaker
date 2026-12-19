@@ -414,6 +414,97 @@ class TestFallbacks:
         words = s.words()
         assert [w["word"] for w in words] == [w.text for w in script]
 
+    async def test_terminal_error_is_not_retried_with_a_replacement(self):
+        class Rejected(Exception):
+            status_code = 400
+
+        s = Session(30, make_script(30))
+        out: list[Any] = []
+
+        async def reader() -> None:
+            try:
+                async for m in s.ht:
+                    out.append(m)
+            except Rejected as exc:
+                out.append(exc)
+
+        rt = asyncio.create_task(reader())
+        step = int(CHUNK * BPS)
+        for i in range(100):
+            s.clock.t += CHUNK
+            await s.ht.send(s.tape[i * step:(i + 1) * step])
+            await _settle()
+        s.engines[0].q.put_nowait(Rejected("400 bad request"))
+        await asyncio.wait_for(rt, 2)
+        assert isinstance(out[-1], Rejected)
+        assert len(s.engines) == 1
+        await s.ht.close()
+
+    async def test_replacement_refused_terminally_is_not_retried(self):
+        class Rejected(Exception):
+            status_code = 400
+
+        s = Session(30, make_script(30), options=lambda i: EngineOptions(
+            fail_at=10.0 if i == 0 else None, connect_error=Rejected("400") if i > 0 else None))
+        with pytest.raises(ConnectionError):
+            await s.run()
+        assert len(s.engines) == 2  # one attempt, then the original error
+
+    async def test_replacement_covers_a_last_final_older_than_the_preroll(self):
+        """Long speech without endpoints: the last final is 14 s old when
+        the primary fails; the ring still has the audio from there."""
+        script = make_script(70)
+        s = Session(70, script, cfg=_cfg(max_stream_duration=300.0, handoff_max_overlap=100.0),
+                    options=lambda i: EngineOptions(final_every=15.0 if i == 0 else 2.0,
+                                                    fail_at=44.0 if i == 0 else None))
+        await s.run()
+        assert_continuous(s)
+
+    async def test_failure_while_the_next_stream_connects_opens_one_replacement(self):
+        class SlowConnect(FakeV1Engine):
+            async def connect(self) -> None:
+                if self.request_id in ("req-1", "req-2"):
+                    await asyncio.sleep(0.3 if self.request_id == "req-1" else 0.6)
+                await super().connect()
+
+        script = make_script(70)
+        s = Session(70, script, engine_cls=SlowConnect,
+                    options=lambda i: EngineOptions(fail_at=35.3 if i == 0 else None))
+
+        async def slow(i: int) -> None:
+            if 350 <= i <= 380:
+                await asyncio.sleep(0.05)  # real time for the connects
+
+        await s.run(on_chunk=slow)
+        assert all(e.closed for e in s.engines)
+        indexes = [st.info.index for st in s.ht._streams]
+        assert len(indexes) == len(set(indexes))
+        assert_continuous(s)
+
+    async def test_finalize_and_end_of_audio_during_recovery_reach_the_replacement(self):
+        script = make_script(40, seed=8)
+        s = Session(40, script, options=lambda i: EngineOptions(fail_at=20.0 if i == 0 else None))
+        finalize = json.dumps({"type": "Finalize"})
+        sent: list[int] = []
+
+        def hook(i: int) -> Any:
+            if s.ht._failed is not None and not sent:
+                sent.append(i)
+                return s.ht.send(finalize)
+            return None
+
+        real_open = s.ht._open_candidate
+
+        async def slow_open(*a: Any, **kw: Any) -> bool:
+            for _ in range(5):
+                await _settle()
+            return await real_open(*a, **kw)
+
+        s.ht._open_candidate = slow_open  # type: ignore[method-assign]
+        await s.run(on_chunk=hook)
+        assert sent
+        assert finalize in s.engines[1].sent
+
     async def test_primary_error_without_candidate_surfaces(self):
         """Every replacement fails too: the error reaches the application
         once the retry budget is spent."""
@@ -675,17 +766,18 @@ class TestSendNeverHangs:
             await asyncio.wait_for(t, 2)
 
     async def test_failed_send_without_a_waiter_does_not_stop_later_sends(self):
-        """Every stream fails: sends keep returning while replacements are
-        tried, then the error reaches the application once."""
+        """The stream fails before it returned anything (its own reconnects
+        are used up): no replacement, and the error reaches the application."""
         ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000",
                               inner_factory=lambda qs: _Inner(fail=True))
         await ht.connect()
         assert ht._primary is not None
         ht._primary.enqueue(b"\0" * 320)  # nobody waits for this one
         await _settle()
-        await asyncio.wait_for(ht.send(b"\0" * 3200), 2)
         with pytest.raises(ConnectionError):
-            await asyncio.wait_for(ht.recv(), 10)
+            await asyncio.wait_for(ht.send(b"\0" * 3200), 2)
+        with pytest.raises(ConnectionError):
+            await asyncio.wait_for(ht.recv(), 2)
         assert await asyncio.wait_for(ht.recv(), 2) is None  # the error is followed by end of stream
         await ht.close()
 
@@ -772,6 +864,39 @@ def test_shift_moves_search_hit_times():
     hit = msg["channel"]["search"][0]["hits"][0]
     assert (hit["start"], hit["end"]) == (101.0, 101.2)
     assert msg["channel"]["alternatives"][0]["words"][0]["start"] == 101.0
+
+
+class TestDisabledHandoff:
+    def _ht(self, monkeypatch: Any, qs: str) -> HandoffTransport:
+        import deepgram_sagemaker.transport as base_module
+
+        monkeypatch.setattr(base_module.SageMakerTransport, "_setup_credentials", lambda self: None)
+        return HandoffTransport(_cfg(), "v1/listen", qs)
+
+    async def test_first_stream_reconnects_when_handoff_is_off_from_the_start(self, monkeypatch):
+        ht = self._ht(monkeypatch, "encoding=speex&sample_rate=16000")
+        assert ht._disabled_reason is not None
+        ht._start()
+        assert ht._primary is not None and ht._primary.transport._reconnect_mid_stream is True
+        await ht.close()
+
+    async def test_first_stream_reconnects_when_handoff_turns_off_later(self, monkeypatch):
+        ht = self._ht(monkeypatch, "encoding=linear16&sample_rate=16000")
+        ht._start()
+        assert ht._primary is not None and ht._primary.transport._reconnect_mid_stream is False
+        ht._disable("test")
+        assert ht._primary.transport._reconnect_mid_stream is True
+        await ht.close()
+
+    async def test_a_stream_that_took_over_never_reconnects_itself(self, monkeypatch):
+        ht = self._ht(monkeypatch, "encoding=linear16&sample_rate=16000")
+        ht._start()
+        assert ht._primary is not None
+        ht._primary.info.index = 1  # as after a handoff
+        ht.handoff_count = 1
+        ht._disable("test")
+        assert ht._primary.transport._reconnect_mid_stream is False
+        await ht.close()
 
 
 class TestHousekeeping:

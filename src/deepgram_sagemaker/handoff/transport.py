@@ -31,7 +31,7 @@ import time
 from typing import Any, Callable
 
 from ..config import SageMakerConfig
-from ..transport import SageMakerTransport, _summarize, logger, resolve_credentials
+from ..transport import _TERMINAL, SageMakerTransport, _summarize, classify, logger, resolve_credentials
 from .audio import AudioFormat, AudioRing, query_params
 from .formats import AudioParser, Forwarder, parser_for
 from .formats.base import GRID_SLACK
@@ -56,6 +56,9 @@ MAX_CONFIGURE_HISTORY = 256
 # A replacement stream that lasts this long (session clock) resets the retry
 # count: later failures get the full max_retries / retry_budget again.
 RECOVERY_STABLE_SECONDS = 10.0
+# Audio kept back to where a replacement stream would start (the end of what
+# is final), at most this many seconds.
+RECOVERY_MAX_REWIND = 60.0
 # Hard cap on buffered audio; reaching it turns the handoff off.
 MAX_RING_BYTES = 256 << 20
 
@@ -81,6 +84,7 @@ class _Stream:
         self.primed_at = 0.0
         self.dead: BaseException | None = None  # set when the writer has stopped
         self.reported = False  # a send failure was passed to the application
+        self.delivered = False  # the stream has returned a message
 
     def enqueue(self, data: Any, want_result: bool = False) -> asyncio.Future[None] | None:
         fut: asyncio.Future[None] | None = asyncio.get_running_loop().create_future() if want_result else None
@@ -91,13 +95,16 @@ class _Stream:
         self.queue.put_nowait((data, fut))
         return fut
 
-    def discard_queue(self) -> None:
-        """Drops queued sends as delivered: a replacement stream gets that
-        audio from the ring buffer."""
+    def discard_queue(self) -> list[Any]:
+        """Drops queued sends as delivered (a replacement stream gets the
+        audio from the ring buffer) and returns what was queued."""
+        dropped = []
         while not self.queue.empty():
-            _data, fut = self.queue.get_nowait()
+            data, fut = self.queue.get_nowait()
+            dropped.append(data)
             if fut is not None and not fut.done():
                 fut.set_result(None)
+        return dropped
 
     def stop_writing(self, exc: BaseException) -> None:
         """Fails every queued and later send: no caller waits forever."""
@@ -180,6 +187,9 @@ class HandoffTransport(SageMakerTransport):
         self._recovery_attempts = 0  # replacement streams opened since the session was last stable
         self._recovery_began = 0.0  # time.monotonic() of the first of them
         self._hold_offset: int | None = None  # audio a replacement stream still needs
+        self._replay_after: list[Any] = []  # Finalize / end of audio for the replacement stream
+        self._open_error: BaseException | None = None  # why the last next stream failed to open
+        self._next_index = 1
         self._configure_history: list[str] = []
         self._tasks: set[asyncio.Task[Any]] = set()
         self._ticker: asyncio.Task[None] | None = None
@@ -255,6 +265,7 @@ class HandoffTransport(SageMakerTransport):
                 )
         self._parser = None
         self._ring = None
+        self._allow_inner_reconnect()
         # Turning the handoff off only stops new streams. A next stream that is
         # already open has lost its audio tracking, so it is abandoned; results
         # of a stream that already took over still go through the strategy.
@@ -285,8 +296,13 @@ class HandoffTransport(SageMakerTransport):
             self._disable(f"audio time stopped at {parser.seconds:.1f}s while audio kept arriving; "
                           "the audio parser may have lost its place")
             return
-        # Keep the pre-roll plus a margin; never drop bytes a candidate may still need.
-        keep = parser.keep_from(self._config.handoff_preroll + GRID_SLACK + 1.0)
+        # Keep the pre-roll plus a margin, and back to where a replacement
+        # stream would start; never drop bytes a candidate may still need.
+        back = self._config.handoff_preroll + GRID_SLACK + 1.0
+        point = self._strategy.resume_point()
+        if point is not None:
+            back = max(back, min(parser.seconds - point + 2.0, RECOVERY_MAX_REWIND))
+        keep = parser.keep_from(back)
         if self._candidate is not None:
             keep = min(keep, self._candidate.offset_bytes)
         if self._hold_offset is not None:
@@ -321,6 +337,14 @@ class HandoffTransport(SageMakerTransport):
         task.add_done_callback(self._tasks.discard)
         return task
 
+    def _allow_inner_reconnect(self) -> None:
+        """With the handoff off and no handoff done, the first stream is the
+        whole session: let it reconnect on its own, as without the handoff."""
+        primary = getattr(self, "_primary", None)
+        if primary is not None and primary.info.index == 0 and not getattr(self, "handoff_count", 0) and hasattr(
+                primary.transport, "_reconnect_mid_stream"):
+            primary.transport._reconnect_mid_stream = True
+
     def _start(self) -> None:
         if self._started:
             return
@@ -328,6 +352,8 @@ class HandoffTransport(SageMakerTransport):
         s = _Stream(self._inner_factory(self.query_string), StreamInfo(0, 0.0, Role.PRIMARY), self.now())
         self._streams.append(s)
         self._primary = s
+        if self._disabled_reason is not None:
+            self._allow_inner_reconnect()
         s.writer = self._spawn(self._write_loop(s))
         s.reader = self._spawn(self._read_loop(s))
         if self._disabled_reason is None:
@@ -376,13 +402,17 @@ class HandoffTransport(SageMakerTransport):
         if self._candidate is not None:
             self._strategy.evaluate(self._mode(age))
 
-    async def _open_candidate(self, start_at: float | None = None, recovery: bool = False) -> bool:
+    async def _open_candidate(self, start_at: float | None = None, recovery: bool = False,
+                              deadline: float | None = None) -> bool:
         """Opens the next stream; True once it is open and primed. With
         ``recovery``, the primary has failed: the stream starts at
-        ``start_at`` (session seconds) and failures are not counted toward
-        turning the handoff off (the caller retries)."""
+        ``start_at`` (session seconds), connecting stops at ``deadline``
+        (``time.monotonic()``), and failures are not counted toward turning
+        the handoff off (the caller retries)."""
         assert self._primary is not None and self._parser is not None and self._ring is not None
-        index = len(self._streams)
+        index = self._next_index
+        self._next_index += 1
+        self._open_error = None
         qs = self._parser.next_query(self.query_string)
         try:
             if self._resolve_in_thread:
@@ -390,6 +420,7 @@ class HandoffTransport(SageMakerTransport):
             inner = self._inner_factory(qs)
         except Exception as exc:  # noqa: BLE001 -- retried later
             logger.warning("stream handoff: stream %d could not be created: %s", index, _summarize(exc))
+            self._open_error = exc
             self._connecting = False
             if not recovery:
                 self._count_candidate_failure()
@@ -407,14 +438,17 @@ class HandoffTransport(SageMakerTransport):
         try:
             connect = getattr(s.transport, "connect", None)
             if connect is not None:
-                await connect()
+                if deadline is None:
+                    await connect()
+                else:
+                    await asyncio.wait_for(connect(), max(0.01, deadline - time.monotonic()))
         except asyncio.CancelledError:
             # The session is closing: release the half-open stream too.
             self._spawn(self._close_inner(s))
             raise
         except Exception as exc:  # noqa: BLE001 -- retried later
-            logger.warning("stream handoff: stream %d failed to open: %s; retrying in %.0fs", index,
-                           _summarize(exc), CANDIDATE_RETRY_DELAY)
+            logger.warning("stream handoff: stream %d failed to open: %s", index, _summarize(exc))
+            self._open_error = exc
             self._connecting = False
             if not recovery:
                 self._count_candidate_failure()
@@ -424,7 +458,9 @@ class HandoffTransport(SageMakerTransport):
         self._connecting = False
         parser, ring = self._parser, self._ring
         if (self._closed or self._app_closed or self._disabled_reason is not None or self._primary is not primary
-                or parser is None or ring is None):
+                or parser is None or ring is None or (not recovery and self._failed is not None)):
+            # (A scheduled next stream that opens after the primary failed is
+            # not used: the replacement starts further back.)
             self._spawn(self._close_inner(s))
             return False
         # Synchronous from here on: no audio can interleave with the pre-roll.
@@ -490,6 +526,10 @@ class HandoffTransport(SageMakerTransport):
                            s.info.index, _summarize(exc), self._candidate.info.index)
             self._emergency()
             return self._primary is not s
+        if classify(exc) == _TERMINAL:
+            return False  # a new stream would be refused the same way
+        if not s.delivered:
+            return False  # the stream already used its own reconnects before its first message
         return self._start_recovery(s, exc)
 
     def _start_recovery(self, s: _Stream, exc: BaseException) -> bool:
@@ -500,43 +540,72 @@ class HandoffTransport(SageMakerTransport):
         preroll_start = parser.seconds - self._config.handoff_preroll
         start_at = max(0.0, min(preroll_start, point - 1.0 if point is not None else preroll_start))
         cut = parser.cut(ring.start, start_at)
+        if cut is not None and point is not None and cut.time > point + 0.05:
+            logger.warning("stream handoff: audio from %.2fs is no longer buffered; results between %.2fs and %.2fs "
+                           "may be missing", point, point, cut.time)
         self._hold_offset = cut.offset if cut is not None else ring.start
         if self._recovery_attempts == 0 or self.now() - s.started >= RECOVERY_STABLE_SECONDS:
             self._recovery_attempts = 0
             self._recovery_began = time.monotonic()
         self._failed = s
-        s.discard_queue()
+        self._replay_after = []
+        for data in s.discard_queue():
+            self._keep_for_replacement(data)
         logger.warning("stream handoff: stream %d failed (%s); opening a replacement stream from %.2fs of audio",
                        s.info.index, _summarize(exc), start_at)
         self._spawn(self._recover(s, exc, start_at))
         return True
+
+    def _keep_for_replacement(self, data: Any) -> None:
+        """A Finalize or the end of audio the failed stream never got goes to
+        the replacement stream after its pre-roll."""
+        if isinstance(data, (bytes, bytearray)):
+            if not data:
+                self._replay_after.append(b"")
+        elif isinstance(data, str) and _message_type(data) == "Finalize":
+            self._replay_after.append(data)
 
     async def _recover(self, failed: _Stream, exc: BaseException, start_at: float) -> None:
         """Opens a replacement stream, then cuts over to it at once. Attempts
         share ``max_retries`` and ``retry_budget`` with replacements that
         failed again soon after they opened."""
         cfg = self._config
+        deadline = self._recovery_began + cfg.retry_budget
+        while self._connecting:  # a scheduled next stream: it is not used, but let it finish
+            await asyncio.sleep(0.05)
+        give_up: BaseException | None = None
         while True:
             if self._closed or self._app_closed or self._primary is not failed:
                 break
             attempts = self._recovery_attempts
-            if attempts > cfg.max_retries or time.monotonic() - self._recovery_began > cfg.retry_budget:
-                logger.warning("stream handoff: no working replacement for stream %d after %d attempts in %.1fs",
-                               failed.info.index, attempts, time.monotonic() - self._recovery_began)
-                self._hold_offset = None
-                self._failed = None
-                self._finish(exc)
-                return
+            if attempts > cfg.max_retries or time.monotonic() >= deadline:
+                give_up = exc
+                break
             if attempts > 0:
-                await asyncio.sleep(self._compute_backoff(attempts - 1))
+                await asyncio.sleep(min(self._compute_backoff(attempts - 1), max(0.0, deadline - time.monotonic())))
                 if self._closed or self._app_closed or self._primary is not failed:
                     break
             self._recovery_attempts += 1
-            if await self._open_candidate(start_at, recovery=True):
+            if await self._open_candidate(start_at, recovery=True, deadline=deadline):
                 self._emergency()
+                if self._primary is not failed and self._primary is not None:
+                    for data in self._replay_after:
+                        self._primary.enqueue(data)
+                self._replay_after = []
+                break
+            if self._open_error is not None and classify(self._open_error) == _TERMINAL:
+                give_up = self._open_error
                 break
         self._hold_offset = None
-        if self._primary is not failed:
+        if self._primary is failed:
+            self._failed = None
+            if give_up is not None:
+                logger.warning("stream handoff: no working replacement for stream %d after %d attempts in %.1fs",
+                               failed.info.index, self._recovery_attempts, time.monotonic() - self._recovery_began)
+                self._finish(exc)
+            elif not self._closed and not self._finished:
+                self._finish(None)  # the application closed the stream meanwhile
+        else:
             self._failed = None
 
     def _abort_candidate(self, reason: str, retry: bool = True) -> None:
@@ -608,7 +677,12 @@ class HandoffTransport(SageMakerTransport):
                         # The audio is in the ring buffer and reaches the next stream.
                         if fut is not None and not fut.done():
                             fut.set_result(None)
-                        s.discard_queue()
+                        if self._failed is s:
+                            self._keep_for_replacement(data)
+                            for queued in s.discard_queue():
+                                self._keep_for_replacement(queued)
+                        else:
+                            s.discard_queue()
                         continue
                     if fut is not None and not fut.done():
                         fut.set_exception(exc)
@@ -640,6 +714,7 @@ class HandoffTransport(SageMakerTransport):
                 msg = await s.transport.recv()
                 if msg is None:
                     break
+                s.delivered = True
                 self._dispatch(s, msg)
         except asyncio.CancelledError:
             raise
@@ -809,10 +884,15 @@ class HandoffTransport(SageMakerTransport):
         if isinstance(data, (bytes, bytearray)):
             if data:
                 self._account_audio(bytes(data))
+            else:
+                self._replay_after.append(b"")  # end of audio: sent after the replacement's pre-roll
             return
         text = data if isinstance(data, str) else json.dumps(data) if isinstance(data, dict) else None
         msg_type = _message_type(text) if text is not None else None
-        if msg_type == "Configure":
+        if msg_type == "Finalize":
+            assert text is not None
+            self._replay_after.append(text)
+        elif msg_type == "Configure":
             assert text is not None
             self._remember_configure(text)
         elif msg_type == "CloseStream":

@@ -72,7 +72,8 @@ def test_merge_drops_the_old_streams_last_word_placed_later():
 
     prefix = [{"word": "you", "start": 171.20, "end": 171.36}, {"word": "there?", "start": 172.24, "end": 172.32}]
     msg = {"type": "TurnInfo", "audio_window_start": 160.0,
-           "words": [{"word": "you", "start": 171.28, "end": 171.36}, {"word": "there?", "start": 172.38, "end": 172.46},
+           "words": [{"word": "you", "start": 171.28, "end": 171.36},
+                     {"word": "there?", "start": 172.38, "end": 172.46},
                      {"word": "If", "start": 172.46, "end": 172.54}]}
     _merge(msg, prefix, 172.32, 160.0)
     assert [w["word"] for w in msg["words"]] == ["you", "there?", "If"]
