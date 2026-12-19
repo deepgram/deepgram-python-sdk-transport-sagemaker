@@ -553,11 +553,15 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
     words up to ``point``, then B's words after it."""
     if msg.get("type") != "TurnInfo":
         return
-    own = [w for w in msg.get("words") or [] if isinstance(w, dict) and isinstance(w.get("start"), (int, float))
-           and isinstance(w.get("end"), (int, float)) and (w["start"] + w["end"]) / 2 > point]
-    if own and prefix and normalize(own[0].get("word")) == normalize(prefix[-1].get("word")) and (
-            own[0]["start"] - prefix[-1]["start"] <= 1.0):
-        own = own[1:]  # the new stream placed A's last word a little later: not a second word
+    timed = [w for w in msg.get("words") or [] if isinstance(w, dict) and isinstance(w.get("start"), (int, float))
+             and isinstance(w.get("end"), (int, float))]
+    own = [w for w in timed if (w["start"] + w["end"]) / 2 > point]
+    if own and prefix and _same_word(own[0], prefix[-1]):
+        # The new stream placed A's last word a little later: not a second
+        # word, unless the new stream has its own copy of A's last word up to
+        # the cut too, as for a real repeat ("no no").
+        if not any(_same_word(w, prefix[-1]) for w in timed if (w["start"] + w["end"]) / 2 <= point):
+            own = own[1:]
     if prefix and isinstance(prefix[-1].get("end"), (int, float)):
         floor = prefix[-1]["end"]
         own = [dict(w, start=min(floor, w["end"])) if w["start"] < floor else w for w in own]  # keep times in order
@@ -566,6 +570,11 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
     msg["transcript"] = " ".join(str(w.get("word", "")) for w in words)
     if isinstance(msg.get("audio_window_start"), (int, float)):
         msg["audio_window_start"] = window_start  # where the session turn began
+
+
+def _same_word(w: dict[str, Any], ref: dict[str, Any]) -> bool:
+    """Same text, starting within a second of ``ref``."""
+    return normalize(w.get("word")) == normalize(ref.get("word")) and abs(w["start"] - ref["start"]) <= 1.0
 
 
 def _words(msg: dict[str, Any]) -> list[tuple[str, float, float]]:

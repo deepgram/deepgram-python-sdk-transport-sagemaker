@@ -66,6 +66,30 @@ def test_merge_keeps_word_times_in_order():
     assert msg["audio_window_start"] == 290.0
 
 
+def test_merge_drops_the_old_streams_last_word_placed_later():
+    """The new stream has A's last word only after the cut: the same word."""
+    from deepgram_sagemaker.handoff.listen_v2 import _merge
+
+    prefix = [{"word": "you", "start": 171.20, "end": 171.36}, {"word": "there?", "start": 172.24, "end": 172.32}]
+    msg = {"type": "TurnInfo", "audio_window_start": 160.0,
+           "words": [{"word": "you", "start": 171.28, "end": 171.36}, {"word": "there?", "start": 172.38, "end": 172.46},
+                     {"word": "If", "start": 172.46, "end": 172.54}]}
+    _merge(msg, prefix, 172.32, 160.0)
+    assert [w["word"] for w in msg["words"]] == ["you", "there?", "If"]
+
+
+def test_merge_keeps_a_real_repeat_at_the_seam():
+    """"no no" across the cut: the new stream has both, so the second stays."""
+    from deepgram_sagemaker.handoff.listen_v2 import _merge
+
+    prefix = [{"word": "said", "start": 9.60, "end": 9.90}, {"word": "no", "start": 10.00, "end": 10.24}]
+    msg = {"type": "TurnInfo", "audio_window_start": 9.0,
+           "words": [{"word": "said", "start": 9.62, "end": 9.90}, {"word": "no", "start": 10.02, "end": 10.22},
+                     {"word": "no", "start": 10.40, "end": 10.64}, {"word": "way", "start": 10.70, "end": 10.90}]}
+    _merge(msg, prefix, 10.24, 9.0)
+    assert [w["word"] for w in msg["words"]] == ["said", "no", "no", "way"]
+
+
 class TestFluxHandoff:
     async def test_factory_builds_handoff_transport(self):
         t = SageMakerTransportFactory(config=_cfg())(f"wss://host/v2/listen?{QS}", {})
