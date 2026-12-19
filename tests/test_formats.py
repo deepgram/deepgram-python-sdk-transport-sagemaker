@@ -434,3 +434,37 @@ def test_matroska_rejects_invalid_element_headers() -> None:
     assert _malformed(b"\xa3\x00")  # zero first size byte
     assert not _malformed(b"\xa3")  # not complete yet
     assert not _malformed(b"\x1f\x43\xb6\x75\x01")
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("name", ["ogg-opus", "flac", "ogg-vorbis", "webm-opus"])
+async def test_pause_in_sending_does_not_look_like_a_stall(name: str, fixtures: dict[str, bytes]) -> None:
+    """After a 40 s pause, the first small chunk does not complete a page or
+    frame, so the audio time does not move yet: that is not a stalled parser."""
+    import asyncio
+
+    from deepgram_sagemaker import SageMakerConfig
+    from deepgram_sagemaker.handoff import HandoffTransport
+
+    from .fakes import FakeClock
+
+    class Rec:
+        async def connect(self) -> None: ...
+        async def send(self, d: Any) -> None: ...
+        async def recv(self) -> Any:
+            await asyncio.sleep(3600)
+        async def close(self) -> None: ...
+
+    if name not in fixtures:
+        pytest.skip(f"ffmpeg cannot encode {name}")
+    data, clk = fixtures[name], FakeClock()
+    ht = HandoffTransport(SageMakerConfig(endpoint_name="e"), "v1/listen", "model=nova-3",
+                          inner_factory=lambda q: Rec(), clock=clk, tick_interval=3600)
+    half = len(data) // 2
+    for i in range(0, half, 200):
+        await ht.send(data[i:min(i + 200, half)])
+        clk.t += 0.02
+    clk.t += 40
+    await ht.send(data[half:half + 200])
+    assert ht._disabled_reason is None
+    await ht.close()

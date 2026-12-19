@@ -44,13 +44,15 @@ CANDIDATE_RETRY_DELAY = 5.0
 MAX_CANDIDATE_FAILURES = 5
 # Size of the pieces the pre-roll audio is sent in.
 PREROLL_CHUNK_BYTES = 8192
-# Wall-clock seconds audio may keep arriving without its parsed time moving
-# before the parser is taken to have lost its place.
-STALL_SECONDS = 30.0
+# Audio that arrives without the parsed time moving, measured in bytes against
+# the session's byte rate (not wall clock: an application may pause sending,
+# and the first small chunk after a pause need not complete a page or frame).
+# Past STALL_* the parser is taken to have lost its place; past STALE_* no
+# next stream opens, because it would start from a stale point.
+STALL_AUDIO_SECONDS, STALL_MIN_BYTES = 30.0, 1 << 20
+STALE_AUDIO_SECONDS, STALE_MIN_BYTES = 5.0, 128 << 10
 # Configure messages kept for replay to next streams.
 MAX_CONFIGURE_HISTORY = 256
-# A next stream opens only if the audio time moved this recently.
-FRESH_SECONDS = 5.0
 # Hard cap on buffered audio; reaching it turns the handoff off.
 MAX_RING_BYTES = 256 << 20
 
@@ -143,7 +145,7 @@ class HandoffTransport(SageMakerTransport):
         self._ring: AudioRing | None = AudioRing(0)
         self._format_logged = False
         self._last_seconds = 0.0
-        self._advanced_at: float | None = None  # wall clock when the audio time last moved
+        self._bytes_at_advance = 0  # audio bytes received when the audio time last moved
         if reason is not None:
             self._disable(reason)
 
@@ -257,11 +259,10 @@ class HandoffTransport(SageMakerTransport):
         if parser.ready and not self._format_logged:
             self._format_logged = True
             logger.info("stream handoff: audio is %s", parser.describe())
-        now = self.now()
-        if parser.seconds > self._last_seconds or self._advanced_at is None:
+        if parser.seconds > self._last_seconds:
             self._last_seconds = parser.seconds
-            self._advanced_at = now
-        elif parser.ready and now - self._advanced_at > STALL_SECONDS:
+            self._bytes_at_advance = parser.end
+        elif parser.ready and self._bytes_without_time() > self._byte_allowance(STALL_AUDIO_SECONDS, STALL_MIN_BYTES):
             self._disable(f"audio time stopped at {parser.seconds:.1f}s while audio kept arriving; "
                           "the audio parser may have lost its place")
             return
@@ -273,6 +274,17 @@ class HandoffTransport(SageMakerTransport):
         parser.prune(ring.start)
         if ring.end - ring.start > MAX_RING_BYTES:
             self._disable(f"more than {MAX_RING_BYTES >> 20} MiB of audio buffered")
+
+    def _bytes_without_time(self) -> int:
+        """Audio bytes received since the parsed audio time last moved."""
+        return self._parser.end - self._bytes_at_advance if self._parser is not None else 0
+
+    def _byte_allowance(self, seconds: float, minimum: int) -> int:
+        """Bytes in ``seconds`` of audio at the session's byte rate so far."""
+        if self._last_seconds <= 0:
+            return minimum
+        # The rate up to when the time last moved: later bytes would inflate it.
+        return max(minimum, int(self._bytes_at_advance / self._last_seconds * seconds))
 
     @property
     def audio_seconds(self) -> float:
@@ -332,9 +344,10 @@ class HandoffTransport(SageMakerTransport):
             and self._parser.ready
             and age >= open_at
             and now >= self._next_attempt
-            # The audio time must be current: a parser that stopped advancing
-            # would start the next stream from a stale point.
-            and self._advanced_at is not None and now - self._advanced_at <= FRESH_SECONDS
+            # Audio that arrives without its time moving means a stale parser,
+            # which would start the next stream from the wrong point. No new
+            # audio at all (only KeepAlive) is fine.
+            and self._bytes_without_time() <= self._byte_allowance(STALE_AUDIO_SECONDS, STALE_MIN_BYTES)
         ):
             self._connecting = True
             self._spawn(self._open_candidate())

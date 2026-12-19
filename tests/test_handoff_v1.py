@@ -701,3 +701,20 @@ class TestHousekeeping:
         await ht._open_candidate()
         assert threads and made
         await ht.close()
+
+
+async def test_next_stream_opens_while_only_keepalives_arrive():
+    """No new audio across the open window (KeepAlive only) must not block the
+    next stream, or the session would end at the SageMaker limit."""
+    s = Session(40, make_script(40))
+    step = int(CHUNK * BPS)
+    for i in range(int(40 / CHUNK)):
+        s.clock.t += CHUNK
+        if i < 200:  # audio for 20 s, then KeepAlive only
+            await s.ht.send(s.tape[i * step:(i + 1) * step])
+        else:
+            await s.ht.send(json.dumps({"type": "KeepAlive"}))
+        s.ht._tick()
+        await _settle()
+    assert len(s.engines) == 2 and s.ht._candidate is not None
+    await s.ht.close()
