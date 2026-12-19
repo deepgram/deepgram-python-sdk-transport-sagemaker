@@ -339,6 +339,35 @@ class TestSageMakerTransportInit:
         assert transport._retry_attempt == 0
 
 
+    @pytest.mark.asyncio
+    async def test_cancelled_connect_is_not_retried(self, monkeypatch):
+        """Cancelling the task that connects must cancel it, not retry it."""
+        calls = 0
+
+        async def slow_connect(self):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(1.0)
+
+        monkeypatch.setattr(SageMakerTransport, "_do_connect", slow_connect)
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep", initial_backoff=0.01, max_backoff=0.01),
+                                       "v1/listen", "")
+        task = asyncio.create_task(transport.connect())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.05)
+        assert calls == 1 and not transport._connected
+
+    @pytest.mark.asyncio
+    async def test_cancelled_error_from_the_stream_is_still_retried(self):
+        """A CancelledError raised by the client while the caller is not being
+        cancelled (a stream the server cut) stays retryable."""
+        transport = SageMakerTransport(SageMakerConfig(endpoint_name="ep"), "v1/listen", "")
+        assert await transport._handle_retryable_error(asyncio.CancelledError()) is True
+
+
 class TestExports:
     """Tests for package-level exports."""
 

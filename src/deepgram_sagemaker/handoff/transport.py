@@ -328,6 +328,8 @@ class HandoffTransport(SageMakerTransport):
             if connect is not None:
                 await connect()
         except asyncio.CancelledError:
+            # The session is closing: release the half-open stream too.
+            asyncio.ensure_future(self._close_inner(s))
             raise
         except Exception as exc:  # noqa: BLE001 -- retried later
             logger.warning("stream handoff: stream %d failed to open: %s; retrying in %.0fs", index,

@@ -315,7 +315,7 @@ class SageMakerTransport:
                     self._connected = True
                     return
                 except BaseException as exc:  # noqa: BLE001 -- classify below
-                    if self._closed:
+                    if self._closed or _cancelling():
                         raise
                     last_error = exc
                     cls = classify(exc)
@@ -464,6 +464,8 @@ class SageMakerTransport:
         if self._close_sent:
             logger.info("handle error: closeSent=True -> treating as normal close")
             return False
+        if isinstance(exc, asyncio.CancelledError) and _cancelling():
+            return False  # the caller's task is being cancelled: never swallow that
         if self._closed:
             # close() was called (for example while a send was in flight):
             # never reconnect a transport the caller has closed.
@@ -684,6 +686,14 @@ class SageMakerTransport:
         finally:
             await self._close_client()
         logger.info("Closed SageMaker connection: %s", self.endpoint_name)
+
+
+def _cancelling() -> bool:
+    """True when the current task has been asked to cancel. The CRT client can
+    also raise ``CancelledError`` for a stream the server cut, which is not a
+    cancellation of the caller and stays retryable."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _summarize(error: BaseException) -> str:

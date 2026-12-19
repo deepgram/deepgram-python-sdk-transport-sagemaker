@@ -576,3 +576,43 @@ class TestSendNeverHangs:
             await asyncio.wait_for(ht.recv(), 2)
         assert await asyncio.wait_for(ht.recv(), 2) is None  # the error is followed by end of stream
         await ht.close()
+
+
+class TestCloseWhileConnecting:
+    async def test_close_releases_a_next_stream_that_is_still_connecting(self):
+        closed: list[int] = []
+
+        class Slow(_Inner):
+            def __init__(self, i: int) -> None:
+                super().__init__()
+                self.i = i
+
+            async def connect(self) -> None:
+                if self.i > 0:
+                    await asyncio.sleep(10)
+
+            async def close(self) -> None:
+                closed.append(self.i)
+                await super().close()
+
+        made: list[Slow] = []
+
+        def factory(qs: str) -> Slow:
+            made.append(Slow(len(made)))
+            return made[-1]
+
+        clock = FakeClock()
+        ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000", inner_factory=factory,
+                              clock=clock, tick_interval=3600)
+        await ht.connect()
+        made[0].gate.set()
+        step = int(CHUNK * BPS)
+        for _ in range(int(36 / CHUNK)):
+            clock.t += CHUNK
+            await ht.send(b"\0" * step)
+        ht._tick()
+        await _settle()
+        assert ht._connecting and len(made) == 2
+        await ht.close()
+        await _settle()
+        assert sorted(closed) == [0, 1]
