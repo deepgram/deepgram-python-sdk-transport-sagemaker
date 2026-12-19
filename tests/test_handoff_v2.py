@@ -91,6 +91,20 @@ def test_merge_keeps_a_real_repeat_at_the_seam():
     assert [w["word"] for w in msg["words"]] == ["said", "no", "no", "way"]
 
 
+def test_merge_does_not_repeat_a_run_the_new_stream_placed_later():
+    """"no no" ends A's prefix; the new stream has the first "no" up to the
+    cut and the second just after it: still two, not three."""
+    from deepgram_sagemaker.handoff.listen_v2 import _merge
+
+    prefix = [{"word": "said", "start": 9.60, "end": 9.90}, {"word": "no", "start": 10.00, "end": 10.20},
+              {"word": "no", "start": 10.30, "end": 10.50}]
+    msg = {"type": "TurnInfo", "audio_window_start": 9.0,
+           "words": [{"word": "said", "start": 9.62, "end": 9.90}, {"word": "no", "start": 10.02, "end": 10.22},
+                     {"word": "no", "start": 10.46, "end": 10.66}, {"word": "then", "start": 10.80, "end": 11.0}]}
+    _merge(msg, prefix, 10.50, 9.0)
+    assert [w["word"] for w in msg["words"]] == ["said", "no", "no", "then"]
+
+
 class TestFluxHandoff:
     async def test_factory_builds_handoff_transport(self):
         t = SageMakerTransportFactory(config=_cfg())(f"wss://host/v2/listen?{QS}", {})

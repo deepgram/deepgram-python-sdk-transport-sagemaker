@@ -481,6 +481,30 @@ class TestFallbacks:
         assert len(indexes) == len(set(indexes))
         assert_continuous(s)
 
+    async def test_a_slow_scheduled_next_stream_does_not_use_up_the_retry_budget(self):
+        """The scheduled next stream is stuck connecting when the primary
+        fails: it is cancelled, and the replacement gets the whole budget."""
+        class SlowConnect(FakeV1Engine):
+            async def connect(self) -> None:
+                if self.request_id == "req-1":
+                    await asyncio.sleep(1.5)
+                if self.request_id == "req-2":
+                    await asyncio.sleep(0.6)
+                await super().connect()
+
+        script = make_script(70)
+        s = Session(70, script, engine_cls=SlowConnect, cfg=_cfg(retry_budget=1.0),
+                    options=lambda i: EngineOptions(fail_at=35.3 if i == 0 else None))
+
+        async def slow(i: int) -> None:
+            if 350 <= i <= 400:
+                await asyncio.sleep(0.05)
+
+        await s.run(on_chunk=slow)
+        assert all(e.closed for e in s.engines)
+        assert not s.engines[1].connected
+        assert_continuous(s)
+
     async def test_finalize_and_end_of_audio_during_recovery_reach_the_replacement(self):
         script = make_script(40, seed=8)
         s = Session(40, script, options=lambda i: EngineOptions(fail_at=20.0 if i == 0 else None))

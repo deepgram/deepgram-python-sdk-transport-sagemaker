@@ -557,11 +557,17 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
              and isinstance(w.get("end"), (int, float))]
     own = [w for w in timed if (w["start"] + w["end"]) / 2 > point]
     if own and prefix and _same_word(own[0], prefix[-1]):
-        # The new stream placed A's last word a little later: not a second
-        # word, unless the new stream has its own copy of A's last word up to
-        # the cut too, as for a real repeat ("no no").
-        if not any(_same_word(w, prefix[-1]) for w in timed if (w["start"] + w["end"]) / 2 <= point):
-            own = own[1:]
+        # The new stream may place A's last words a little later. A ends with
+        # a run of the same word ("no no"): the copies the new stream has up
+        # to the cut are its own; any of the run it is missing there, it
+        # placed after the cut, and those are not further words.
+        text = normalize(prefix[-1].get("word"))
+        a_run = _trailing_run([w for w in prefix if isinstance(w, dict)], text)
+        b_run = _trailing_run([w for w in timed if (w["start"] + w["end"]) / 2 <= point], text)
+        drop = 0
+        while drop < min(a_run - b_run, len(own)) and _same_word(own[drop], prefix[-1]):
+            drop += 1
+        own = own[drop:]
     if prefix and isinstance(prefix[-1].get("end"), (int, float)):
         floor = prefix[-1]["end"]
         own = [dict(w, start=min(floor, w["end"])) if w["start"] < floor else w for w in own]  # keep times in order
@@ -570,6 +576,16 @@ def _merge(msg: dict[str, Any], prefix: list[dict[str, Any]], point: float, wind
     msg["transcript"] = " ".join(str(w.get("word", "")) for w in words)
     if isinstance(msg.get("audio_window_start"), (int, float)):
         msg["audio_window_start"] = window_start  # where the session turn began
+
+
+def _trailing_run(words: list[dict[str, Any]], text: str) -> int:
+    """How many words at the end of ``words`` have this text."""
+    n = 0
+    for w in reversed(words):
+        if normalize(w.get("word")) != text:
+            break
+        n += 1
+    return n
 
 
 def _same_word(w: dict[str, Any], ref: dict[str, Any]) -> bool:

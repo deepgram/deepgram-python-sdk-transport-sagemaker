@@ -190,6 +190,7 @@ class HandoffTransport(SageMakerTransport):
         self._replay_after: list[Any] = []  # Finalize / end of audio for the replacement stream
         self._open_error: BaseException | None = None  # why the last next stream failed to open
         self._next_index = 1
+        self._open_task: asyncio.Task[Any] | None = None  # the scheduled next stream being opened
         self._configure_history: list[str] = []
         self._tasks: set[asyncio.Task[Any]] = set()
         self._ticker: asyncio.Task[None] | None = None
@@ -398,7 +399,7 @@ class HandoffTransport(SageMakerTransport):
             and self._bytes_without_time() <= self._byte_allowance(STALE_AUDIO_SECONDS, STALE_MIN_BYTES)
         ):
             self._connecting = True
-            self._spawn(self._open_candidate())
+            self._open_task = self._spawn(self._open_candidate())
         if self._candidate is not None:
             self._strategy.evaluate(self._mode(age))
 
@@ -443,7 +444,9 @@ class HandoffTransport(SageMakerTransport):
                 else:
                     await asyncio.wait_for(connect(), max(0.01, deadline - time.monotonic()))
         except asyncio.CancelledError:
-            # The session is closing: release the half-open stream too.
+            # The session is closing, or the primary failed: release the
+            # half-open stream too.
+            self._connecting = False
             self._spawn(self._close_inner(s))
             raise
         except Exception as exc:  # noqa: BLE001 -- retried later
@@ -547,6 +550,12 @@ class HandoffTransport(SageMakerTransport):
         if self._recovery_attempts == 0 or self.now() - s.started >= RECOVERY_STABLE_SECONDS:
             self._recovery_attempts = 0
             self._recovery_began = time.monotonic()
+        task = self._open_task
+        if self._connecting and task is not None and not task.done():
+            # A scheduled next stream would start too late to replace this
+            # one, and its connect could use up the retry budget: drop it.
+            task.cancel()
+            self._connecting = False
         self._failed = s
         self._replay_after = []
         for data in s.discard_queue():
@@ -571,8 +580,6 @@ class HandoffTransport(SageMakerTransport):
         failed again soon after they opened."""
         cfg = self._config
         deadline = self._recovery_began + cfg.retry_budget
-        while self._connecting:  # a scheduled next stream: it is not used, but let it finish
-            await asyncio.sleep(0.05)
         give_up: BaseException | None = None
         while True:
             if self._closed or self._app_closed or self._primary is not failed:

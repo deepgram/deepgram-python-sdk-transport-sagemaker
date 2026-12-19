@@ -193,7 +193,8 @@ the end of the results the application already has as final (for Flux STT,
 before the start of the turn in progress), and cuts over to it as soon as
 it is open, with repeats removed by time. While it opens, `send()` keeps
 returning: audio waits in the buffer, a `Configure` is replayed to the
-replacement, a `Finalize` or end of audio is sent to it after its pre-roll,
+replacement, a `Finalize` or end of audio is sent to it after its pre-roll
+(so a `Finalize` takes effect after all audio sent while it opened),
 and `KeepAlive` is dropped. The buffer keeps audio back to the end of what is
 final, up to 60 seconds; if that point is older, a warning names the span
 that may be missing. Opening a replacement is retried with the usual backoff
