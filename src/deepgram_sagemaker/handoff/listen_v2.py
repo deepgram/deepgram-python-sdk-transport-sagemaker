@@ -450,7 +450,10 @@ class ListenV2Strategy(HandoffStrategy):
                 else:
                     emit.extend(turn.msgs)
                 continue
-            before = turn.ended or (turn.first_start is not None and turn.first_start < anchor - 0.05)
+            # A turn B has finished is before the cut only if it ended by the
+            # anchor: B can be ahead of A and have finished later turns too.
+            ended_before = turn.ended and (turn.last_end is None or turn.last_end <= anchor + MATCH_TOLERANCE)
+            before = ended_before or (turn.first_start is not None and turn.first_start < anchor - 0.05)
             if before:
                 dropped.add(idx)
                 dropped_new += len(turn.words)

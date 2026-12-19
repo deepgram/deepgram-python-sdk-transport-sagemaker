@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Callable
 
 from deepgram_sagemaker import SageMakerTransportFactory
 from deepgram_sagemaker.handoff import HandoffTransport
@@ -165,3 +165,76 @@ class TestFluxHandoff:
         anchor = float(line.split("anchor=")[1].split("s ")[0])
         last_bad = max(w.end for w in script if 36.0 <= w.start < 44.0)
         assert anchor >= last_bad + 15.0
+
+
+class _Host:
+    """Minimal host for driving the Flux strategy directly."""
+
+    def __init__(self, agreement: float) -> None:
+        self.out: list[dict[str, Any]] = []
+        self.cuts: list[Any] = []
+        self.t = 0.0
+        self.agreement = agreement
+
+    def emit(self, m: str) -> None:
+        self.out.append(json.loads(m))
+
+    def cutover(self, info: Any) -> None:
+        self.cuts.append(info)
+
+    def now(self) -> float:
+        return self.t
+
+    def send_control(self, *_a: Any) -> None:
+        pass
+
+
+def _new_stream_ahead(agreement: float) -> tuple[_Host, Any, Any, Any, Callable[..., None]]:
+    """A finished turn 50; during the overlap B (offset 90 s) finishes the
+    same next turn and a further short turn before A has finished it."""
+    from deepgram_sagemaker.handoff.listen_v2 import ListenV2Strategy
+    from deepgram_sagemaker.handoff.strategy import Role, StreamInfo
+
+    host = _Host(agreement)
+    st = ListenV2Strategy(host, {})
+    old = StreamInfo(0, 0.0, Role.PRIMARY)
+    new = StreamInfo(1, 90.0, Role.CANDIDATE, live_from=95.0)
+    seq = {0: 0, 1: 0}
+
+    def ti(stream: Any, event: str, idx: int, words: list[tuple[str, float, float]], ws: float, we: float) -> None:
+        off = stream.offset
+        seq[stream.index] += 1
+        st.on_message(stream, json.dumps({
+            "type": "TurnInfo", "request_id": f"req-{stream.index}", "event": event, "turn_index": idx,
+            "sequence_id": seq[stream.index], "audio_window_start": ws - off, "audio_window_end": we - off,
+            "words": [{"word": w, "start": s - off, "end": e - off} for w, s, e in words], "transcript": ""}))
+
+    ti(old, "StartOfTurn", 50, [("x", 96.0, 96.3)], 96.0, 96.5)
+    ti(old, "EndOfTurn", 50, [("x", 96.0, 96.3)], 96.0, 97.0)
+    st.begin(old, new)
+    tw = [("hello", 100.0, 100.3), ("there", 100.35, 100.5)]
+    ti(old, "StartOfTurn", 51, tw, 100.0, 100.6)
+    ti(new, "StartOfTurn", 3, tw, 100.0, 100.6)
+    ti(new, "EndOfTurn", 3, tw, 100.0, 101.0)
+    ti(new, "StartOfTurn", 4, [("yes", 101.2, 101.4)], 101.2, 101.5)
+    ti(new, "EndOfTurn", 4, [("yes", 101.2, 101.4)], 101.2, 101.9)
+    ti(old, "EndOfTurn", 51, tw, 100.0, 101.0)
+    return host, st, old, new, ti
+
+
+def _ends(host: _Host) -> list[tuple[int, list[str]]]:
+    return [(m["turn_index"], [w["word"] for w in m["words"]]) for m in host.out if m.get("event") == "EndOfTurn"]
+
+
+def test_turn_the_new_stream_finished_after_the_anchor_is_kept():
+    host, _st, _old, _new, _ti = _new_stream_ahead(agreement=0.0)
+    assert len(host.cuts) == 1 and host.cuts[0].anchor == 100.5
+    assert _ends(host) == [(50, ["x"]), (51, ["hello", "there"]), (52, ["yes"])]
+
+
+def test_emergency_cut_keeps_turns_the_new_stream_finished_later():
+    host, st, _old, _new, _ti = _new_stream_ahead(agreement=1000.0)  # never agreed: no cut yet
+    assert not host.cuts
+    st.emergency()  # the old stream fails
+    assert len(host.cuts) == 1
+    assert _ends(host) == [(50, ["x"]), (51, ["hello", "there"]), (52, ["yes"])]
