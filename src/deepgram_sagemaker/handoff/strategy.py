@@ -99,6 +99,12 @@ class HandoffStrategy:
     def evaluate(self, mode: Mode) -> None:
         """Called periodically while a handoff is in progress."""
 
+    def resume_point(self) -> float | None:
+        """Session time a replacement stream should start transcribing from
+        when the primary fails with no candidate open (the end of what the
+        application has as final); None when unknown."""
+        return None
+
     def emergency(self) -> None:
         """The primary stream ended while a candidate was open: cut over now."""
         self.host.cutover(CutoverInfo(anchor=0.0, reason="primary stream ended"))

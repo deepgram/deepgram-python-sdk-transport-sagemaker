@@ -124,6 +124,9 @@ class ListenV1Strategy(HandoffStrategy):
         self.mode = mode
         self._evaluate()
 
+    def resume_point(self) -> float | None:
+        return self.committed_end
+
     def emergency(self) -> None:
         if self.new is None or self.old is None:
             return
@@ -194,6 +197,9 @@ class ListenV1Strategy(HandoffStrategy):
         if stream.index > 0:
             _shift(msg, stream.offset)
             text = None
+            floor = stream.state.get("floor")
+            if floor is not None and not _above_floor(msg, *floor):
+                return
         self._finish_emit(stream, msg, text)
 
     def _first_request_id(self, stream: StreamInfo, msg: dict[str, Any]) -> None:
@@ -244,7 +250,7 @@ class ListenV1Strategy(HandoffStrategy):
 
     def _guard(self, msg: dict[str, Any]) -> bool:
         """Keep the timeline monotonic: drop words centred before the end of
-        the last final word emitted, and start finals at the committed end."""
+        the last final word emitted, and start results at the committed end."""
         changed = False
         for alt in _alternatives(msg):
             words = alt.get("words") or []
@@ -253,7 +259,7 @@ class ListenV1Strategy(HandoffStrategy):
                 alt["words"] = kept
                 alt["transcript"] = _transcript(kept)
                 changed = True
-        if msg.get("is_final") and float(msg.get("start", 0.0)) < self.committed_end:
+        if float(msg.get("start", 0.0)) < self.committed_end:
             end = _end(msg)
             msg["start"] = r6(self.committed_end)
             msg["duration"] = r6(max(0.0, end - self.committed_end))
@@ -384,6 +390,9 @@ class ListenV1Strategy(HandoffStrategy):
         new.state["speakers"] = spk
         dropped_old = sum(len(_words(m)) for m in self.held if m.get("type") == "Results")
         cut_mid, anchor = plan["cut_mid"], plan["anchor"]
+        # Results the new stream sends after the cut obey the same cut: a
+        # replacement stream opened after a failure has none yet at the cut.
+        new.state["floor"] = (cut_mid, max(anchor, self.committed_end))
         dropped_new = sum(1 for w in self.b_words if w.mid <= cut_mid)
         out: list[dict[str, Any]] = []
         for msg in self.b_msgs:
@@ -424,6 +433,28 @@ class ListenV1Strategy(HandoffStrategy):
         for msg in out:
             self._finish_emit(new, msg, None)
         self.host.cutover(info)
+
+
+def _above_floor(msg: dict[str, Any], cut_mid: float, anchor: float) -> bool:
+    """Trims a message of the new stream to what comes after the cut; False
+    when nothing is left."""
+    msg_type = msg.get("type")
+    if msg_type == "Results":
+        had_words = bool(_words_raw(msg))
+        for alt in _alternatives(msg):
+            words = alt.get("words") or []
+            kept = [w for w in words if (w["start"] + w["end"]) / 2 > cut_mid]
+            if len(kept) != len(words):
+                alt["words"] = kept
+                alt["transcript"] = _transcript(kept)
+        if had_words:
+            return bool(_words_raw(msg))
+        return _end(msg) > anchor + 0.01
+    if msg_type == "UtteranceEnd":
+        return float(msg.get("last_word_end", 0.0)) > cut_mid
+    if msg_type == "SpeechStarted":
+        return float(msg.get("timestamp", 0.0)) >= anchor
+    return True
 
 
 def _alternatives(msg: dict[str, Any]) -> list[dict[str, Any]]:

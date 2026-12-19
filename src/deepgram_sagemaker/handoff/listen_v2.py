@@ -131,6 +131,9 @@ class ListenV2Strategy(HandoffStrategy):
             self.forced_since = self.host.now()
         self._evaluate()
 
+    def resume_point(self) -> float | None:
+        return self.a_turn_start if self.a_in_turn else self.a_last_end
+
     def emergency(self) -> None:
         if self.new is None or self.old is None:
             return
@@ -226,6 +229,22 @@ class ListenV2Strategy(HandoffStrategy):
             dropped: set[int] = stream.state.setdefault("dropped", set())
             if isinstance(idx, int):
                 if idx in dropped:
+                    return
+                pending = stream.state.get("pending_continue")
+                if pending is not None and idx not in turn_map:
+                    target, continue_at = pending
+                    turn_start = continue_at[2]
+                    if not any((s + e) / 2 > turn_start for _t, s, e in _words(msg)):
+                        if msg.get("event") == "EndOfTurn":
+                            dropped.add(idx)  # a turn the application already has from A
+                        return
+                    del stream.state["pending_continue"]
+                    turn_map[idx] = target
+                    stream.state.setdefault("merge", {})[idx] = continue_at
+                floor = stream.state.get("floor")
+                if (floor is not None and idx not in stream.state.get("merge", {})
+                        and not _after_floor(msg, floor, idx in turn_map, stream.state.setdefault("waiting", set()),
+                                             dropped)):
                     return
                 if idx not in turn_map:
                     base = self.a_turn if self.a_turn is not None else -1
@@ -428,7 +447,12 @@ class ListenV2Strategy(HandoffStrategy):
         emit: list[dict[str, Any]] = []
         dropped_new = 0
         cont: int | None = None
-        if continue_at is not None and self.a_turn is not None:
+        if continue_at is not None and self.a_turn is not None and not self.b_turns:
+            # B has sent no turn yet (a replacement stream opened after a
+            # failure, from before A's open turn): its first turn with a word
+            # inside A's open turn continues it, and earlier ones are dropped.
+            new.state["pending_continue"] = (self.a_turn, continue_at)
+        elif continue_at is not None and self.a_turn is not None:
             # The first B turn with a word after the cut point, or still open,
             # continues A's open turn; if there is none yet, B's next turn does.
             point = continue_at[1]
@@ -466,6 +490,9 @@ class ListenV2Strategy(HandoffStrategy):
         agreement = self.tracker.seconds if self.tracker is not None else 0.0
         agreed = self.mode is Mode.STRICT and not reason.startswith(("forced", "primary"))
         old_final, new_final = self.a_window_end, self.b_window_end
+        # Turns the new stream starts after the cut obey the same cut: a
+        # replacement stream opened after a failure has none yet at the cut.
+        new.state["floor"] = continue_at[1] if continue_at is not None else anchor
         self._reset_handoff()
         self.handoffs += 1
         self.renumber = True
@@ -475,6 +502,37 @@ class ListenV2Strategy(HandoffStrategy):
         for msg in emit:
             self._finish_emit(new, msg, None)
         self.host.cutover(info)
+
+
+def _after_floor(msg: dict[str, Any], floor: float, shown: bool, waiting: set[int], dropped: set[int]) -> bool:
+    """For a new-stream turn that is not a continued one: keeps only its
+    words after ``floor`` (a no-op for turns that begin after it). A turn not
+    ``shown`` yet with no such words is held back (``waiting``), and dropped
+    if it ends that way; its first message shown becomes its
+    ``StartOfTurn``. False when the message is not to be shown."""
+    idx = msg["turn_index"]
+    words = [w for w in msg.get("words") or [] if isinstance(w, dict)]
+    kept = [w for w in words if isinstance(w.get("start"), (int, float)) and isinstance(w.get("end"), (int, float))
+            and (w["start"] + w["end"]) / 2 > floor + 0.02]
+    if not kept and not shown:
+        window = msg.get("audio_window_start")
+        if not words and isinstance(window, (int, float)) and window >= floor:
+            return True  # a turn that begins after the cut, with no words yet
+        if msg.get("event") == "EndOfTurn":
+            dropped.add(idx)
+        else:
+            waiting.add(idx)
+        return False
+    if kept and len(kept) != len(words):
+        msg["words"] = kept
+        msg["transcript"] = " ".join(str(w.get("word", "")) for w in kept)
+        if isinstance(msg.get("audio_window_start"), (int, float)):
+            msg["audio_window_start"] = max(msg["audio_window_start"], kept[0]["start"])
+    if idx in waiting:
+        waiting.discard(idx)
+        if msg.get("event") != "EndOfTurn":
+            msg["event"] = "StartOfTurn"
+    return True
 
 
 def _settled(window_end: float, open_words: list[tuple[str, float, float]] | None,
