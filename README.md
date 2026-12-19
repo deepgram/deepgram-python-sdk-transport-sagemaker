@@ -193,11 +193,19 @@ the end of the results the application already has as final (for Flux STT,
 before the start of the turn in progress), and cuts over to it as soon as
 it is open, with repeats removed by time. While it opens, `send()` keeps
 returning: audio waits in the buffer, a `Configure` is replayed to the
-replacement, and `KeepAlive` is dropped. Opening a replacement is retried
-with the usual backoff within `max_retries` and `retry_budget`, shared by
-replacements that fail again within 10 seconds; after that, the error
-reaches the application. A `CloseStream` sent before the replacement is
-open ends the session without the results after the failure. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
+replacement, a `Finalize` or end of audio is sent to it after its pre-roll,
+and `KeepAlive` is dropped. The buffer keeps audio back to the end of what is
+final, up to 60 seconds; if that point is older, a warning names the span
+that may be missing. Opening a replacement is retried with the usual backoff
+within `max_retries` and `retry_budget` (a time limit on all attempts
+together), shared by replacements that fail again within 10 seconds; after
+that, the error reaches the application. It also reaches the application at
+once when the error is a rejection (a 4xx other than 424 and 429), or when the
+failed stream had returned nothing yet (it has already used its own
+reconnects). A `CloseStream` sent before the replacement is open ends the
+session without the results after the failure. With the handoff turned off
+before any handoff, the first stream reconnects on its own as without the
+handoff. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
 whether it was agreed or forced, the overlap and agreement seconds, the stream
 ages, the anchor, the matched words and the speaker map.
 
