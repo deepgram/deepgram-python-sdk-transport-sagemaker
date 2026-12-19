@@ -465,6 +465,12 @@ def _shift(msg: dict[str, Any], offset: float) -> None:
                 for key in ("start", "end"):
                     if isinstance(w.get(key), (int, float)):
                         w[key] = r6(w[key] + offset)
+        channel = msg.get("channel")
+        for search in (channel.get("search") or []) if isinstance(channel, dict) else []:
+            for hit in (search.get("hits") or []) if isinstance(search, dict) else []:
+                for key in ("start", "end"):
+                    if isinstance(hit, dict) and isinstance(hit.get(key), (int, float)):
+                        hit[key] = r6(hit[key] + offset)
     elif msg_type == "UtteranceEnd":
         if isinstance(msg.get("last_word_end"), (int, float)):
             msg["last_word_end"] = r6(msg["last_word_end"] + offset)

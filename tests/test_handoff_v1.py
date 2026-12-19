@@ -648,3 +648,15 @@ class TestParserSafety:
         await s.run()
         assert s.ht._disabled_reason is not None and "buffered" in s.ht._disabled_reason
         assert_continuous(s)
+
+
+def test_shift_moves_search_hit_times():
+    from deepgram_sagemaker.handoff.listen_v1 import _shift
+
+    msg = {"type": "Results", "start": 1.0, "channel": {
+        "alternatives": [{"words": [{"word": "a", "start": 1.0, "end": 1.2}]}],
+        "search": [{"query": "a", "hits": [{"confidence": 0.9, "start": 1.0, "end": 1.2, "snippet": "a"}]}]}}
+    _shift(msg, 100.0)
+    hit = msg["channel"]["search"][0]["hits"][0]
+    assert (hit["start"], hit["end"]) == (101.0, 101.2)
+    assert msg["channel"]["alternatives"][0]["words"][0]["start"] == 101.0
