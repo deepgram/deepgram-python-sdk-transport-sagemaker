@@ -116,7 +116,7 @@ class HandoffTransport(SageMakerTransport):
     ) -> None:
         super().__init__(config, invocation_path, query_string)
         self._inner_factory: InnerFactory = inner_factory or (
-            lambda qs: SageMakerTransport(config, invocation_path, qs)
+            lambda qs: SageMakerTransport(config, invocation_path, qs, reconnect_mid_stream=False)
         )
         self._clock = clock or time.monotonic
         self._tick_interval = tick_interval

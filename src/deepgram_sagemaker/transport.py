@@ -174,8 +174,8 @@ class SageMakerTransport:
     """SageMaker BiDi streaming transport satisfying the ``AsyncTransport`` protocol.
 
     Connection is established lazily on the first ``send()`` or ``recv()``
-    call, since the transport is constructed synchronously by the SDK's shim
-    layer. The transport internally retries transient AWS errors (throttling,
+    call, since the transport is constructed synchronously by the SDK's
+    transport factory. The transport internally retries transient AWS errors (throttling,
     pool-acquire timeouts, transient connect/timeout failures) with jittered
     exponential backoff, bounded by :attr:`SageMakerConfig.max_retries` and
     :attr:`SageMakerConfig.retry_budget`. Terminal errors (auth, validation)
@@ -198,8 +198,18 @@ class SageMakerTransport:
         config: SageMakerConfig,
         invocation_path: str,
         query_string: str,
+        *,
+        reconnect_mid_stream: bool = True,
     ) -> None:
         self._config = config
+        # False for streams a HandoffTransport manages: after the server has
+        # consumed audio, a reconnect would restart the stream's timeline at
+        # zero under the handoff's offset, so the failure is surfaced instead
+        # and the handoff handles it.
+        self._reconnect_mid_stream = reconnect_mid_stream
+        # The replay buffer still holds every audio byte sent: a reconnect
+        # replays from the start and keeps the stream's timeline.
+        self._replay_complete = True
         self.endpoint_name = config.endpoint_name
         self.region = config.region
         self.invocation_path = invocation_path
@@ -448,6 +458,7 @@ class SageMakerTransport:
         while self._replay_bytes > cap and self._replay:
             dropped = self._replay.popleft()
             self._replay_bytes -= dropped.bytes_len
+            self._replay_complete = False
 
     def _clear_replay(self) -> None:
         self._replay.clear()
@@ -466,6 +477,9 @@ class SageMakerTransport:
             return False
         if isinstance(exc, asyncio.CancelledError) and _cancelling():
             return False  # the caller's task is being cancelled: never swallow that
+        if not self._reconnect_mid_stream and not self._replay_complete:
+            logger.info("handle error: mid-stream failure surfaced to the stream handoff (%s)", _summarize(exc))
+            return False
         if self._closed:
             # close() was called (for example while a send was in flight):
             # never reconnect a transport the caller has closed.
@@ -641,6 +655,7 @@ class SageMakerTransport:
         )
         if is_close_only:
             return
+        self._replay_complete = False  # the replay buffer is cleared below
         if self._retry_attempt != 0 or self._retry_window_start != 0.0 or self._retry_not_before != 0.0:
             logger.info(
                 "payload ack: data received (%dB) -> resetting retry counters "
