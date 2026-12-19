@@ -186,9 +186,18 @@ tries again 5 seconds later; after 5 failures in a row it turns the handoff off
 for the session. Turning the handoff off only stops new streams: a session
 that has already handed off keeps one timeline. A stream that fails after the
 API has consumed some of its audio is not reconnected inside the session
-(the new connection would start its own timeline at zero): if the next
-stream is open it takes over at once, otherwise the error reaches the
-application. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
+(the new connection would start its own timeline at zero). Instead, if the
+next stream is open it takes over at once. Otherwise the transport opens a
+replacement stream from the buffered audio, starting about a second before
+the end of the results the application already has as final (for Flux STT,
+before the start of the turn in progress), and cuts over to it as soon as
+it is open, with repeats removed by time. While it opens, `send()` keeps
+returning: audio waits in the buffer, a `Configure` is replayed to the
+replacement, and `KeepAlive` is dropped. Opening a replacement is retried
+with the usual backoff within `max_retries` and `retry_budget`, shared by
+replacements that fail again within 10 seconds; after that, the error
+reaches the application. A `CloseStream` sent before the replacement is
+open ends the session without the results after the failure. Each handoff is logged at `INFO` on the `deepgram_sagemaker` logger:
 whether it was agreed or forced, the overlap and agreement seconds, the stream
 ages, the anchor, the matched words and the speaker map.
 
@@ -256,8 +265,13 @@ stream's request id. Interim `Metadata` from old streams is not passed on.
   chained or multiplexed Ogg, and `multichannel=true` turn the handoff off
   with a warning; the stream then ends at the SageMaker limit as before. So
   does audio the parser loses its place in (for example, stray bytes inside
-  WebM, Matroska, FLAC or Ogg), audio that keeps arriving for 30 seconds
-  without its time moving, and more than 256 MiB of buffered audio. MP3 and
+  WebM, Matroska, FLAC or Ogg), audio whose time stops moving while more
+  than 30 seconds' worth of bytes (at the rate seen so far, and at least
+  1 MiB) keeps arriving, and more than 256 MiB of buffered audio. A pause in
+  sending is not a stall. A next stream does not open while more than 5
+  seconds' worth of bytes (at least 128 KiB) has arrived without the audio
+  time moving; with no new audio at all (only `KeepAlive`), it opens as
+  usual. MP3 and
   AAC skip stray bytes and carry on. Up to 256 `Configure` messages are kept
   and replayed to each next stream.
 - For compressed audio, the new stream's timeline depends on how the
