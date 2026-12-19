@@ -111,6 +111,29 @@ class TestFluxHandoff:
         assert len(words) == len(set((w, i) for i, w in enumerate(words)))
         assert words[-1] == s.script[-1].text
 
+    async def test_primary_error_without_candidate_is_recovered(self, caplog):
+        """The primary fails before a next stream is open (Flux counts
+        Connected as a payload, so the inner stream could not reconnect): a
+        replacement takes over and the turns stay one stream's."""
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        for fail_at in (12.0, 17.3, 21.9, 26.4):
+            s = _session(45, seed=3, options=lambda i, f=fail_at: EngineOptions(fail_at=f if i == 0 else None))
+            await s.run()
+            assert s.ht._primary is not None and s.ht._primary.info.index >= 1, fail_at
+            assert_turns_continuous(s)
+        assert any("opening a replacement stream" in r.getMessage() for r in caplog.records)
+
+    async def test_recovery_inside_one_long_turn_continues_the_turn(self):
+        class LongTurns(FakeV2Engine):
+            turn_gap = 5.0  # one turn for the whole session
+
+        s = Session(45, make_script(45, seed=2), qs=QS, engine_cls=LongTurns, path="v2/listen",
+                    options=lambda i: EngineOptions(fail_at=20.0 if i == 0 else None))
+        await s.run()
+        assert s.ht._primary is not None and s.ht._primary.info.index >= 1
+        assert_turns_continuous(s)
+        assert {m["turn_index"] for m in _turns(s)} == {0}
+
     async def test_cut_inside_one_long_turn_continues_the_turn(self, caplog):
         caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
 

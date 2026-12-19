@@ -306,7 +306,117 @@ class TestFallbacks:
         await s.run(close=False)
         assert s.out and s.ht._eof
 
+    async def test_primary_error_without_candidate_is_recovered(self, caplog):
+        """The primary fails before a next stream is open: a replacement
+        opens from the ring buffer and the application sees one stream."""
+        caplog.set_level(logging.INFO, logger="deepgram_sagemaker")
+        script = make_script(50, seed=4)
+        s = Session(50, script, options=lambda i: EngineOptions(fail_at=20.0 if i == 0 else None))
+        await s.run()
+        assert any("opening a replacement stream" in r.getMessage() for r in caplog.records)
+        assert len(s.engines) >= 2 and s.ht._primary is not None and s.ht._primary.info.index >= 1
+        assert_continuous(s)
+
+    async def test_recovery_retries_a_replacement_that_fails_to_open(self):
+        script = make_script(50, seed=5)
+        s = Session(50, script, options=lambda i: EngineOptions(
+            fail_at=20.0 if i == 0 else None,
+            connect_error=ConnectionError("throttled") if i in (1, 2) else None))
+
+        async def wait_for_recovery(i: int) -> None:
+            while s.ht._failed is not None:  # backoff runs on the real clock
+                await asyncio.sleep(0.05)
+
+        await s.run(on_chunk=wait_for_recovery)
+        assert len(s.engines) >= 4
+        assert s.engines[3].connected
+        assert_continuous(s)
+
+    async def test_recovery_keeps_configure_and_drops_keepalive(self):
+        """Messages the application sends while the replacement opens: a
+        Configure is replayed to it, a KeepAlive has nowhere to go."""
+        script = make_script(40, seed=8)
+        s = Session(40, script, options=lambda i: EngineOptions(fail_at=20.0 if i == 0 else None))
+        configure = json.dumps({"type": "Configure", "processors": {"x": 1}})
+
+        during: list[int] = []
+
+        def hook(i: int) -> Any:
+            if s.ht._failed is not None:
+                during.append(i)
+
+                async def send() -> None:
+                    await s.ht.send(configure)
+                    await s.ht.send(json.dumps({"type": "KeepAlive"}))
+                return send()
+            return None
+
+        real_open = s.ht._open_candidate
+
+        async def slow_open(*a: Any, **kw: Any) -> bool:
+            await asyncio.sleep(0)
+            for _ in range(5):
+                await _settle()
+            return await real_open(*a, **kw)
+
+        s.ht._open_candidate = slow_open  # type: ignore[method-assign]
+        await s.run(on_chunk=hook)
+        assert during
+        assert configure in s.ht._configure_history
+        assert any(m == configure for m in s.engines[1].sent)
+        assert not any(isinstance(m, str) and "KeepAlive" in m for e in s.engines for m in e.sent)
+        assert_continuous(s)
+
+    async def test_close_during_recovery_ends_the_session(self):
+        s = Session(30, make_script(30), options=lambda i: EngineOptions(
+            fail_at=10.0 if i == 0 else None, connect_error=ConnectionError("down") if i > 0 else None))
+        out: list[Any] = []
+        step = int(CHUNK * BPS)
+        for i in range(int(12 / CHUNK)):
+            s.clock.t += CHUNK
+            await s.ht.send(s.tape[i * step:(i + 1) * step])
+            await _settle()
+        assert s.ht._failed is not None
+        await s.ht.send(json.dumps({"type": "CloseStream"}))  # must not raise
+        while (m := await asyncio.wait_for(s.ht.recv(), 5)) is not None:
+            out.append(m)
+        assert out
+        await s.ht.close()
+
+    async def test_failed_write_with_a_next_stream_open_cuts_over(self):
+        """A send nobody waits for fails on the primary while a next stream
+        is open: the session cuts over instead of ending."""
+        script = make_script(70, seed=6)
+        s = Session(70, script)
+        sentinel = b"\x01" * 7
+        state = {"done": False}
+
+        def hook(i: int) -> None:
+            ht = s.ht
+            if state["done"] or ht._candidate is None or ht._primary is None or ht._primary.info.index != 0:
+                return
+            state["done"] = True
+            engine = s.engines[0]
+            real = engine.send
+
+            async def send(data: Any) -> None:
+                if data == sentinel:
+                    raise ConnectionError("broken pipe")
+                await real(data)
+
+            engine.send = send  # type: ignore[method-assign]
+            ht._primary.enqueue(sentinel)  # no future
+
+        await s.run(on_chunk=hook)
+        assert state["done"]
+        assert s.ht.handoff_count >= 1
+        assert s.ht._primary is not None and s.ht._primary.info.index >= 1
+        words = s.words()
+        assert [w["word"] for w in words] == [w.text for w in script]
+
     async def test_primary_error_without_candidate_surfaces(self):
+        """Every replacement fails too: the error reaches the application
+        once the retry budget is spent."""
         s = Session(5, make_script(5), options=lambda i: EngineOptions(fail_at=2.0))
         out: list[Any] = []
         with pytest.raises(ConnectionError):
@@ -317,10 +427,11 @@ class TestFallbacks:
                     await _settle()
             await drive()
             while True:
-                m = await s.ht.recv()
+                m = await asyncio.wait_for(s.ht.recv(), 10)
                 if m is None:
                     break
                 out.append(m)
+        assert len(s.engines) <= s.ht._config.max_retries + 2
         await s.ht.close()
 
     async def test_candidate_connect_failure_is_retried(self, caplog):
@@ -564,16 +675,17 @@ class TestSendNeverHangs:
             await asyncio.wait_for(t, 2)
 
     async def test_failed_send_without_a_waiter_does_not_stop_later_sends(self):
+        """Every stream fails: sends keep returning while replacements are
+        tried, then the error reaches the application once."""
         ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000",
                               inner_factory=lambda qs: _Inner(fail=True))
         await ht.connect()
         assert ht._primary is not None
         ht._primary.enqueue(b"\0" * 320)  # nobody waits for this one
         await _settle()
+        await asyncio.wait_for(ht.send(b"\0" * 3200), 2)
         with pytest.raises(ConnectionError):
-            await asyncio.wait_for(ht.send(b"\0" * 3200), 2)
-        with pytest.raises(ConnectionError):
-            await asyncio.wait_for(ht.recv(), 2)
+            await asyncio.wait_for(ht.recv(), 10)
         assert await asyncio.wait_for(ht.recv(), 2) is None  # the error is followed by end of stream
         await ht.close()
 
