@@ -810,11 +810,18 @@ class TestHousekeeping:
         monkeypatch.setattr(ht_module, "resolve_credentials", fake_resolve)
         monkeypatch.setattr(base_module, "_export_credentials", fake_export)
         monkeypatch.setattr(base_module.SageMakerTransport, "_setup_credentials", lambda self: None)
+        built: list[Any] = []
+
+        async def no_connect(self: Any) -> None:  # no network in unit tests
+            built.append(self)
+
+        monkeypatch.setattr(base_module.SageMakerTransport, "connect", no_connect)
         ht = HandoffTransport(_cfg(), "v1/listen", "encoding=linear16&sample_rate=16000")
         ht._primary = ht_module._Stream(_Inner(), ht_module.StreamInfo(0, 0.0, ht_module.Role.PRIMARY), 0.0)
         ht._parser = ht_module.parser_for(ht._params)[0]
         ht._ring = ht_module.AudioRing(0)
-        await ht._open_candidate()
+        assert await ht._open_candidate()
+        assert built
         assert where["resolve"] is not threading.main_thread()
         assert where["export"] is threading.main_thread()
         await ht.close()
